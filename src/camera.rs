@@ -27,17 +27,6 @@ pub struct CameraSample {
     pub seq: u64,
     /// Region average in display-encoded sRGB, each channel in 0..1.
     pub rgb_encoded: [f64; 3],
-    /// Full RGBA frame for the live targeting view. The frame is a normal
-    /// camera picture and is only kept in memory while a measurement session
-    /// has the camera open.
-    pub preview: Arc<CameraPreview>,
-}
-
-#[derive(Debug)]
-pub struct CameraPreview {
-    pub width: usize,
-    pub height: usize,
-    pub rgba: Arc<Vec<u8>>,
 }
 
 pub struct CameraHandle {
@@ -316,13 +305,8 @@ fn camera_worker(
         };
         decode_failures = 0;
         let (w, h) = (decoded.width() as usize, decoded.height() as usize);
-        let raw = decoded.into_raw();
-        let rgb_encoded = roi_mean_rgba(&raw, w, h);
-        let preview = Arc::new(CameraPreview {
-            width: w,
-            height: h,
-            rgba: Arc::new(raw),
-        });
+        let raw = decoded.as_raw();
+        let rgb_encoded = roi_mean_rgba(raw, w, h);
         let peak = rgb_encoded[0].max(rgb_encoded[1]).max(rgb_encoded[2]);
         let now = Instant::now();
         let first = *first_frame.get_or_insert(now);
@@ -353,11 +337,7 @@ fn camera_worker(
             set_status(&status, CameraStatus::Ready { name: name.clone() });
         }
         if let Ok(mut slot) = latest.lock() {
-            *slot = Some(CameraSample {
-                seq,
-                rgb_encoded,
-                preview,
-            });
+            *slot = Some(CameraSample { seq, rgb_encoded });
         }
     }
 

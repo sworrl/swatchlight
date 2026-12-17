@@ -1,6 +1,6 @@
 [package]
 name = "swatchlight"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 description = "Swatchlight - a screen-as-lamp, real-world color picker for Windows."
 license = "AGPL-3.0-or-later"
@@ -19,7 +19,6 @@ windows = { version = "0.62.2", features = [
   "Win32_Foundation",
   "Win32_Graphics_Gdi",
   "Win32_Media_Audio",
-  "Win32_Media_MediaFoundation",
   "Win32_Security",
   "Win32_System_DataExchange",
   "Win32_System_LibraryLoader",
