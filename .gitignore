@@ -1,0 +1,7 @@
+/target/
+/.cache/
+/reference/
+/tools/
+/dist/
+*.log
+*.tmp
