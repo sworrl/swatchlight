@@ -33,6 +33,7 @@ pub struct CameraHandle {
     latest: Arc<Mutex<Option<CameraSample>>>,
     status: Arc<Mutex<CameraStatus>>,
     stop: Arc<AtomicBool>,
+    done: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -41,19 +42,25 @@ impl CameraHandle {
         let latest = Arc::new(Mutex::new(None));
         let status = Arc::new(Mutex::new(CameraStatus::Starting));
         let stop = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
         let latest_t = Arc::clone(&latest);
         let status_t = Arc::clone(&status);
         let stop_t = Arc::clone(&stop);
+        let done_t = Arc::clone(&done);
 
         let join = thread::Builder::new()
             .name("swatchlight-camera".into())
-            .spawn(move || camera_worker(latest_t, status_t, stop_t))
+            .spawn(move || {
+                camera_worker(latest_t, status_t, stop_t);
+                done_t.store(true, Ordering::SeqCst);
+            })
             .ok();
 
         Self {
             latest,
             status,
             stop,
+            done,
             join,
         }
     }
@@ -73,10 +80,28 @@ impl CameraHandle {
 impl Drop for CameraHandle {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        if let Some(join) = self.join.take() {
-            let _ = join.join();
+        // Never let a wedged camera driver freeze the UI. Normally the worker
+        // notices `stop` within one frame (33 ms) and closes the device; after
+        // a short bounded wait the JoinHandle is detached so the thread can
+        // finish on its own.
+        let deadline = Instant::now() + Duration::from_millis(350);
+        while !self.done.load(Ordering::SeqCst) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        if self.done.load(Ordering::SeqCst) {
+            if let Some(join) = self.join.take() {
+                let _ = join.join();
+            }
         }
     }
+}
+
+/// Enumerate cameras without opening one. `Ok(Some(name))` means Camera glow
+/// has hardware available; the device itself stays dark until a measurement is
+/// requested.
+pub fn probe_camera() -> Result<Option<String>, String> {
+    let cameras = query(ApiBackend::Auto).map_err(|e| format!("Could not list cameras: {e}"))?;
+    Ok(choose_camera_index(&cameras).map(|i| cameras[i].human_name()))
 }
 
 fn set_status(status: &Arc<Mutex<CameraStatus>>, value: CameraStatus) {

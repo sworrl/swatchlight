@@ -6,7 +6,9 @@ use std::mem::{size_of, zeroed};
 use std::thread::sleep;
 use std::time::Duration;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
+use windows::Win32::Foundation::{
+    GetLastError, GlobalFree, ERROR_ALREADY_EXISTS, HANDLE, HGLOBAL, HWND,
+};
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
     GetMonitorInfoW, MonitorFromWindow, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER,
@@ -17,6 +19,7 @@ use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
@@ -108,15 +111,6 @@ pub fn find_main_window() -> Option<HWND> {
     }
 }
 
-/// Hide Swatchlight to the notification area. The resident helper keeps the
-/// global shortcut and tray icon alive.
-pub fn hide_main_window() -> bool {
-    let Some(hwnd) = find_main_window() else {
-        return false;
-    };
-    unsafe { ShowWindow(hwnd, SW_HIDE).as_bool() }
-}
-
 /// Bring Swatchlight back from the tray. A registered global hotkey gives
 /// Windows permission to hand us the foreground.
 pub fn show_main_window() -> bool {
@@ -129,6 +123,82 @@ pub fn show_main_window() -> bool {
         let _ = SetForegroundWindow(hwnd);
     }
     true
+}
+
+pub fn show_window_handle(raw: isize) -> bool {
+    if raw == 0 {
+        return false;
+    }
+    unsafe {
+        let hwnd = HWND(raw as *mut c_void);
+        let _ = ShowWindow(hwnd, SW_RESTORE);
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+    }
+    true
+}
+
+/// winit needs to process Minimized(true) first; only then is it safe to hide
+/// the native window without its event loop spinning. If a hotkey restored the
+/// window during the short delay, IsIconic is false and we leave it visible.
+pub fn hide_after_minimize_later(raw: isize, delay_ms: u64) {
+    if raw == 0 {
+        return;
+    }
+    std::thread::spawn(move || {
+        sleep(Duration::from_millis(delay_ms));
+        unsafe {
+            let hwnd = HWND(raw as *mut c_void);
+            if windows::Win32::UI::WindowsAndMessaging::IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+    });
+}
+
+pub enum SingleInstance {
+    Owner(HANDLE),
+    AlreadyRunning,
+}
+
+/// A per-session named mutex prevents a second Swatchlight from opening a
+/// second camera, competing for the global hotkey, or showing the wrong window.
+pub fn acquire_single_instance() -> SingleInstance {
+    let name = wide("Local\\Swatchlight.SingleInstance.v1");
+    unsafe {
+        match CreateMutexW(None, false, PCWSTR(name.as_ptr())) {
+            Ok(handle) => {
+                if GetLastError() == ERROR_ALREADY_EXISTS {
+                    SingleInstance::AlreadyRunning
+                } else {
+                    SingleInstance::Owner(handle)
+                }
+            }
+            Err(_) => SingleInstance::Owner(HANDLE::default()),
+        }
+    }
+}
+
+/// Ask whichever instance owns the mutex to reveal itself. The resident helper
+/// handles SHOW_EXISTING_MSG; retry briefly in case it is still starting.
+pub fn signal_existing_instance() {
+    let class = wide("SwatchlightResidentWindow");
+    for _ in 0..32 {
+        unsafe {
+            if let Ok(hwnd) = FindWindowW(PCWSTR(class.as_ptr()), PCWSTR::null()) {
+                if !hwnd.0.is_null() {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                        Some(hwnd),
+                        crate::hotkey::SHOW_EXISTING_MSG,
+                        windows::Win32::Foundation::WPARAM(0),
+                        windows::Win32::Foundation::LPARAM(0),
+                    );
+                    return;
+                }
+            }
+        }
+        sleep(Duration::from_millis(40));
+    }
 }
 
 pub fn cursor_xy() -> Option<(i32, i32)> {

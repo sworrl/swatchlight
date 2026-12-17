@@ -17,7 +17,7 @@ Swatchlight is a Rust reimplementation and extension of the idea behind [nocamer
 
 ### Global shortcut: Ctrl + Alt + Shift + C
 
-While Swatchlight is running — normally in the tray — press **Ctrl+Alt+Shift+C from any app**. Windows hands the shortcut to Swatchlight, which comes forward and immediately starts the active capture (measure with Camera glow, or open the screen eyedropper). Use the tray icon's left click to just open Swatchlight, or its right-click menu for **Open**, **Measure now**, and **Quit**. The Capture mode screen shows whether the shortcut was registered and whether the tray icon is ready. If another app already owns the combination, Swatchlight says so there instead of silently failing.
+While Swatchlight is running — normally in the tray — press **Ctrl+Alt+Shift+C from any app**. Windows hands the shortcut to Swatchlight, which comes forward and immediately starts the active capture (measure with Camera glow, or open the screen eyedropper). Use the tray icon's left click to just open Swatchlight, or its right-click menu for **Open**, **Measure now**, and **Quit**. The Capture mode screen shows whether the shortcut was registered and whether the tray icon is ready. If another app already owns the combination, Swatchlight says so there instead of silently failing. Launching Swatchlight again while it is already running does not start a second copy; it brings the running window forward.
 
 The hotkey is implemented with the Win32 `RegisterHotKey` API and the tray with `Shell_NotifyIconW`. The installer intentionally does **not** create a startup entry or touch the Startup folder. After a reboot, launch Swatchlight once from the Start Menu (pin it there for one click); the global shortcut is then active again for that session.
 
@@ -37,7 +37,7 @@ Prefer no installer? `Swatchlight.exe` is also attached as a portable single-fil
 
 1. Put the object you want to sample **flat against the top centre of the screen, just under the webcam**, where the light glows. A matte surface works best.
 2. Press **Space** (or click **Measure now**) while holding it there. Keep it still for about three seconds.
-3. The screen shows white, blinks black once, then shows white again. The black frame measures the room’s own light and it is subtracted from the two white frames.
+3. The webcam opens only for this measurement and closes as soon as the scan ends. The screen shows white, blinks black once, then shows white again. The black frame measures the room’s own light and it is subtracted from the two white frames.
 4. The new color fills the screen and is copied to the clipboard. Press **Space** for the next one.
 
 ![A measured color](docs/assets/result.png)
@@ -51,7 +51,7 @@ This is the closest Windows equivalent to nocamera’s approach. The screen ligh
 - Requires **Windows 11 24H2 or later** and a device whose ambient-light sensor actually exposes **Chromaticity**. Plenty of laptops report brightness only (lux), and desktops usually have no sensor at all. Capture mode shows **Unavailable** in those cases, and Auto falls through to the next option.
 - The first time you use it, Swatchlight asks for a white reference. Hold white paper to the screen and press **Space**. Press **W** at any time to set it again.
 - This path uses the public Windows sensor API, not a private driver. That makes it portable across PCs but dependent on vendors implementing colour chromaticity.
-- **Testing note:** light-sensor mode compiles and its math/state is unit-tested, but the PC used to build v0.1.0 reports no colour light sensor. This backend has not yet been validated against real colour-sensor hardware. If yours has one, feedback is very welcome.
+- **Testing note:** light-sensor mode compiles and its math/state is unit-tested, but the PC used to build v0.1.1 reports no colour light sensor. This backend has not yet been validated against real colour-sensor hardware. If yours has one, feedback is very welcome.
 
 ### Screen eyedropper
 
@@ -107,7 +107,7 @@ Get-FileHash .\Swatchlight.exe -Algorithm SHA256
 - No network code, telemetry, analytics, accounts, or auto-update.
 - No startup entry, scheduled task, or Startup-folder item. The installer only copies files and creates shortcuts; Swatchlight is resident in the tray only after you launch it.
 - History, format choice, calibration values, and capture-mode preference are stored in `%APPDATA%\Swatchlight\state.json` unless `SWATCHLIGHT_STATE_DIR` overrides the directory.
-- **Camera glow** turns the webcam indicator on. **Light sensor** and **Screen eyedropper** do not touch the webcam. The audio cues are generated in memory; there are no audio files and nothing is recorded.
+- **Camera glow** opens the webcam only while a measurement is running (starting camera → white/black/white scan) and closes it when the scan ends, fails, is cancelled, or Swatchlight is hidden. It stays dark while idle, the result is showing, or history is open. **Light sensor** and **Screen eyedropper** do not touch the webcam. The audio cues are generated in memory.
 - Screen eyedropper copies the current monitor into memory for the duration of the overlay and does not write it to disk. As with any screenshot tool, choose your moment if sensitive content is visible. Normal usage never captures the screen otherwise.
 
 ## How it works
@@ -120,7 +120,7 @@ screen black ──▶ room light ──┘
 - **Camera:** a small worker thread opens the first real webcam (virtual cameras are skipped unless no other exists), picks a smooth mode such as 640×480 at 30 fps, averages a central region, converts sRGB to linear light, and records the last part of each white/black/white phase. A scan is rejected if too little light returns or if the two white frames differ by more than about 38% (movement).
 - **Light sensor:** XYZ is built from lux + xy (`X = lux·x/y`, `Y = lux`, `Z = lux·(1−x−y)/y`), sampled during white → black → white. A calibrated XYZ white reference is required so brightness in lux does not distort the result. If the two white frames disagree by more than 30%, the scan is rejected.
 - **Color:** reflected light is divided channel-wise by the white reference. Readings brighter than white are scaled down together so hue is preserved instead of clipping. A contrast-aware ink picks dark or near-white text so every result stays legible. UI is custom-drawn with egui/glow; no WebView or browser is involved.
-- **Resident helper:** a small Win32 message window owns the tray icon and `RegisterHotKey`; it wakes the egui thread with the hotkey/tray command. Closing the main window or pressing Esc hides it instead of ending the process. No service or background process runs when Swatchlight is not open.
+- **Resident helper:** a small Win32 message window owns the tray icon and `RegisterHotKey`; it wakes the egui thread with the hotkey/tray command. Closing the main window or pressing Esc hides it instead of ending the process. A named single-instance mutex ensures only one copy can own the camera and shortcut. No service or background process runs when Swatchlight is not open.
 
 The light you see from the screen is not a calibrated D65 source, screens vary, and webcams have their own colour processing. Treat glow results as useful starting points; use the screen eyedropper for pixel-exact digital work.
 
@@ -151,6 +151,7 @@ pwsh -File scripts\build-installer.ps1 -SkipBuild
 - Screen eyedropper: real GDI capture, frozen display, pixel sampling, keyboard/dev choose path, and resulting history entry verified.
 - Color ambient-light sensor: unavailable on the build PC; logic covered by unit tests only. See the note above.
 - Resident helper: `RegisterHotKey` registration succeeded and `Shell_NotifyIconW` added the tray icon on the build PC. A `WM_HOTKEY` was delivered to the resident window while Swatchlight was hidden; the window became visible, the screen eyedropper opened, and a color was kept. Esc-to-tray and hotkey wake were exercised. The tray right-click menu uses the same command queue.
+- Bugfix checks for 0.1.1: a real OS-level Ctrl+Alt+Shift+C keypress (via `keybd_event`, not just a posted message) revealed the hidden window and started a Camera glow measurement. A second launch exited and revealed the first instance (one process, no second camera). The tray-hidden process used **0.00 CPU seconds over two seconds**. Camera worker threads appeared only during capture and were gone after the result.
 - Installer: built with Inno Setup 6.7.3, silently installed on the build PC (exit 0), verified the installed executable's signature, the Start Menu folder and shortcuts, and the uninstall registry entry. An uninstall removed the folder and shortcuts. Both release files were re-scanned with Microsoft Defender before publishing.
 - 30 unit tests cover color conversion, ink contrast, scan subtraction/drift rejection, format strings, camera ROI, settings round-trips, glow/loupe rendering properties, camera privacy choice, sound headers, and CLI-independent state math.
 

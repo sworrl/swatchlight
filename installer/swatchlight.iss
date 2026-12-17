@@ -2,7 +2,7 @@
 ; Build from the repository root with scripts\build-installer.ps1
 
 #define MyAppName "Swatchlight"
-#define MyAppVersion "0.1.0"
+#define MyAppVersion "0.1.1"
 #define MyAppPublisher "Falcon Technix"
 #define MyAppURL "https://github.com/sworrl/swatchlight"
 #define MyAppExeName "Swatchlight.exe"
@@ -16,9 +16,9 @@ AppPublisher={#MyAppPublisher}
 AppPublisherURL={#MyAppURL}
 AppSupportURL={#MyAppURL}/issues
 AppUpdatesURL={#MyAppURL}/releases
-VersionInfoVersion=0.1.0.0
-VersionInfoProductVersion=0.1.0
-VersionInfoProductTextVersion=0.1.0
+VersionInfoVersion=0.1.1.0
+VersionInfoProductVersion=0.1.1
+VersionInfoProductTextVersion=0.1.1
 VersionInfoCompany={#MyAppPublisher}
 VersionInfoDescription={#MyAppName} setup
 VersionInfoProductName={#MyAppName}

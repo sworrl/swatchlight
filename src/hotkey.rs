@@ -38,6 +38,7 @@ pub const HOTKEY_LABEL: &str = "Ctrl+Alt+Shift+C";
 const HOTKEY_ID: i32 = 0x5A57;
 const TRAY_ID: u32 = 1;
 const WM_TRAY: u32 = WM_APP + 7;
+pub const SHOW_EXISTING_MSG: u32 = WM_APP + 9;
 const CMD_OPEN: usize = 101;
 const CMD_MEASURE: usize = 102;
 const CMD_QUIT: usize = 103;
@@ -60,6 +61,7 @@ struct Shared {
     commands: Mutex<VecDeque<ResidentCommand>>,
     ctx: Context,
     info: Mutex<HotkeyInfo>,
+    main_hwnd: Mutex<Option<isize>>,
 }
 
 static SHARED: OnceLock<Arc<Shared>> = OnceLock::new();
@@ -80,6 +82,7 @@ impl Resident {
                 tray_added: false,
                 detail: "starting the global shortcut…".into(),
             }),
+            main_hwnd: Mutex::new(None),
         });
         let _ = SHARED.set(Arc::clone(&shared));
         let hwnd_slot = Arc::new(Mutex::new(None));
@@ -127,6 +130,14 @@ impl Resident {
                 detail: "global shortcut state unavailable".into(),
             })
     }
+
+    /// Give the helper the exact top-level window it belongs to. This avoids
+    /// guessing with FindWindow and makes a hotkey reveal the right instance.
+    pub fn set_main_window(&self, raw: isize) {
+        if let Ok(mut slot) = self.shared.main_hwnd.lock() {
+            *slot = Some(raw);
+        }
+    }
 }
 
 impl Drop for Resident {
@@ -150,12 +161,20 @@ impl Drop for Resident {
 fn send(cmd: ResidentCommand) {
     // A hidden winit window may not be scheduled for redraw until it is shown
     // again, so let the helper reveal it directly before waking egui.
-    if matches!(cmd, ResidentCommand::Open | ResidentCommand::Measure) {
-        crate::platform::show_main_window();
-    }
     let Some(shared) = SHARED.get() else {
         return;
     };
+    if matches!(cmd, ResidentCommand::Open | ResidentCommand::Measure) {
+        let raw = shared.main_hwnd.lock().ok().and_then(|v| *v);
+        match raw {
+            Some(raw) => {
+                crate::platform::show_window_handle(raw);
+            }
+            None => {
+                crate::platform::show_main_window();
+            }
+        }
+    }
     if let Ok(mut q) = shared.commands.lock() {
         q.push_back(cmd);
     }
@@ -327,6 +346,10 @@ unsafe extern "system" fn resident_wndproc(
     match msg {
         WM_HOTKEY if wparam.0 == HOTKEY_ID as usize => {
             send(ResidentCommand::Measure);
+            LRESULT(0)
+        }
+        SHOW_EXISTING_MSG => {
+            send(ResidentCommand::Open);
             LRESULT(0)
         }
         WM_TRAY => {

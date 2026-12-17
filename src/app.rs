@@ -86,6 +86,7 @@ enum View {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
     Idle,
+    Warmup,
     Hold,
     Scan,
     Pour,
@@ -200,6 +201,9 @@ pub struct SwatchlightApp {
     state: AppState,
     glow_tex: TextureHandle,
     camera: Option<CameraHandle>,
+    camera_present: bool,
+    camera_name: Option<String>,
+    camera_problem: Option<String>,
     sensor: LightSensorBackend,
     last_sensor: Option<SensorReading>,
     sounds: SoundBank,
@@ -210,6 +214,7 @@ pub struct SwatchlightApp {
     phase: Phase,
     phase_started: Instant,
     pending_calibration: bool,
+    warmup_calibrating: bool,
     scan: Option<ScanCtx>,
     pending_result: Option<PendingResult>,
     pour_color: Rgb,
@@ -228,6 +233,7 @@ pub struct SwatchlightApp {
     hidden: bool,
     start_hidden: bool,
     hidden_once: bool,
+    main_hwnd: Option<isize>,
 }
 
 impl SwatchlightApp {
@@ -239,10 +245,23 @@ impl SwatchlightApp {
         let sounds = SoundBank::new(state.sound);
         let resident = Some(Resident::start(&cc.egui_ctx));
         let start_hidden = std::env::args().any(|a| a == "--tray");
-        let mut app = Self {
+        let camera_wanted = needs_camera(state.preferred_mode, sensor.is_ready());
+        let (camera_present, camera_name, camera_problem) = if camera_wanted {
+            match crate::camera::probe_camera() {
+                Ok(Some(name)) => (true, Some(name), None),
+                Ok(None) => (false, None, Some("No webcam was found on this PC.".into())),
+                Err(e) => (false, None, Some(e)),
+            }
+        } else {
+            (false, None, None)
+        };
+        let app = Self {
             state,
             glow_tex,
             camera: None,
+            camera_present,
+            camera_name,
+            camera_problem,
             sensor,
             last_sensor: None,
             sounds,
@@ -252,6 +271,7 @@ impl SwatchlightApp {
             phase: Phase::Idle,
             phase_started: now,
             pending_calibration: false,
+            warmup_calibrating: false,
             scan: None,
             pending_result: None,
             pour_color: Rgb::WHITE,
@@ -274,18 +294,32 @@ impl SwatchlightApp {
             hidden: false,
             start_hidden,
             hidden_once: false,
+            main_hwnd: None,
         };
-        // Never power on the webcam unless the chosen mode actually needs it.
-        // In Auto, a colour ambient-light sensor wins and the camera stays cold.
-        app.sync_camera_for_mode();
+        // The camera is enumerated above but never opened here: it wakes only
+        // for the seconds a measurement needs it.
         app
     }
 
-    fn hide_to_tray(&mut self, ctx: &Context) {
+    fn hide_to_tray(&mut self, ctx: &Context, now: Instant) {
         if self.hidden {
             return;
         }
-        platform::hide_main_window();
+        if matches!(self.phase, Phase::Warmup | Phase::Hold | Phase::Scan) {
+            self.scan = None;
+            self.pending_result = None;
+            self.phase = Phase::Idle;
+            self.pending_calibration = false;
+            self.warmup_calibrating = false;
+            self.camera = None;
+            self.fade_bg_to(PAGE, 0.25, now);
+        }
+        // Tell winit/eframe, not just Win32: a raw ShowWindow(SW_HIDE) leaves
+        // winit's event loop spinning at 100% CPU on this Windows build.
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        if let Some(raw) = self.main_hwnd {
+            platform::hide_after_minimize_later(raw, 180);
+        }
         self.hidden = true;
         // Nothing to animate while hidden. The resident helper calls
         // request_repaint as soon as the hotkey or tray menu wakes us.
@@ -293,7 +327,15 @@ impl SwatchlightApp {
     }
 
     fn show_window(&mut self, ctx: &Context) {
-        platform::show_main_window();
+        match self.main_hwnd {
+            Some(raw) => {
+                platform::show_window_handle(raw);
+            }
+            None => {
+                platform::show_main_window();
+            }
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         self.hidden = false;
     }
@@ -340,14 +382,37 @@ impl SwatchlightApp {
         needs_camera(self.state.preferred_mode, self.sensor.is_ready())
     }
 
-    fn sync_camera_for_mode(&mut self) {
-        if self.camera_needed() {
-            if self.camera.is_none() {
-                self.camera = Some(CameraHandle::spawn());
+    fn refresh_camera_presence(&mut self) {
+        self.camera = None;
+        self.warmup_calibrating = false;
+        match crate::camera::probe_camera() {
+            Ok(Some(name)) => {
+                self.camera_present = true;
+                self.camera_name = Some(name);
+                self.camera_problem = None;
             }
+            Ok(None) => {
+                self.camera_present = false;
+                self.camera_name = None;
+                self.camera_problem = Some("No webcam was found on this PC.".into());
+            }
+            Err(e) => {
+                self.camera_present = false;
+                self.camera_name = None;
+                self.camera_problem = Some(e);
+            }
+        }
+    }
+
+    fn sync_camera_for_mode(&mut self) {
+        self.camera = None;
+        self.warmup_calibrating = false;
+        if self.camera_needed() {
+            self.refresh_camera_presence();
         } else {
-            // Dropping the handle joins the worker and closes the webcam.
-            self.camera = None;
+            self.camera_present = false;
+            self.camera_name = None;
+            self.camera_problem = None;
         }
     }
 
@@ -524,16 +589,13 @@ impl SwatchlightApp {
     }
 
     fn camera_ready(&self) -> bool {
-        matches!(self.camera_status(), CameraStatus::Ready { .. })
+        self.camera_present || matches!(self.camera_status(), CameraStatus::Ready { .. })
     }
 
-    /// Auto blocks measuring only while it is still deciding whether the
-    /// webcam works. Once the webcam is ready it becomes the preferred backend;
-    /// once it fails, the screen eyedropper is used instead.
     fn auto_starting(&self) -> bool {
-        self.state.preferred_mode == PreferredMode::Auto
-            && !self.sensor.is_ready()
-            && matches!(self.camera_status(), CameraStatus::Starting)
+        self.phase == Phase::Warmup
+            && self.state.preferred_mode == PreferredMode::Auto
+            && self.camera.is_some()
     }
 
     fn active_backend(&self) -> Backend {
@@ -564,7 +626,7 @@ impl SwatchlightApp {
     fn backend_reason(&self, b: Backend) -> String {
         match b {
             Backend::Camera => match self.camera_status() {
-                CameraStatus::Starting => "The webcam is still starting. Give it a moment, or press R in Capture mode to retry it.".into(),
+                CameraStatus::Starting => String::new(),
                 CameraStatus::Ready { .. } => String::new(),
                 CameraStatus::Unavailable(reason) => reason,
             },
@@ -616,18 +678,23 @@ impl SwatchlightApp {
             return "checking for a color light sensor and webcam…".into();
         }
         match self.active_backend() {
-            Backend::Camera => {
-                if let Some(sample) = self.camera.as_ref().and_then(|c| c.latest()) {
-                    format!(
-                        "webcam  R {:5.1}  G {:5.1}  B {:5.1}  ·  camera on",
-                        sample.rgb_encoded[0] * 255.0,
-                        sample.rgb_encoded[1] * 255.0,
-                        sample.rgb_encoded[2] * 255.0
-                    )
-                } else {
-                    "webcam  waiting for a picture…".into()
+            Backend::Camera => match self.camera.as_ref().map(|c| c.status()) {
+                Some(CameraStatus::Starting) => "webcam  starting…  ·  camera on".into(),
+                Some(CameraStatus::Ready { .. }) => {
+                    match self.camera.as_ref().and_then(|c| c.latest()) {
+                        Some(sample) => format!(
+                            "webcam  R {:5.1}  G {:5.1}  B {:5.1}  ·  camera on",
+                            sample.rgb_encoded[0] * 255.0,
+                            sample.rgb_encoded[1] * 255.0,
+                            sample.rgb_encoded[2] * 255.0
+                        ),
+                        None => "webcam  starting…  ·  camera on".into(),
+                    }
                 }
-            }
+                Some(CameraStatus::Unavailable(_)) => "webcam  unavailable".into(),
+                None if self.camera_present => "webcam  idle  ·  opens only while measuring".into(),
+                None => "webcam  unavailable".into(),
+            },
             Backend::Sensor => {
                 if let Some(reading) = self.last_sensor {
                     format!(
@@ -645,8 +712,8 @@ impl SwatchlightApp {
     }
 
     fn mode_pill_text(&self) -> String {
-        if self.auto_starting() {
-            "CHECKING CAMERA…".into()
+        if self.phase == Phase::Warmup {
+            "STARTING CAMERA…".into()
         } else {
             self.active_backend().pill().into()
         }
@@ -693,10 +760,24 @@ impl SwatchlightApp {
             .scan
             .as_ref()
             .is_some_and(|s| s.kind == ScanKind::Camera)
-            && !self.camera_ready()
-            && matches!(self.phase, Phase::Hold | Phase::Scan);
+            && matches!(self.phase, Phase::Hold | Phase::Scan)
+            && !self
+                .camera
+                .as_ref()
+                .is_some_and(|c| matches!(c.status(), CameraStatus::Ready { .. }));
         if camera_scan_interrupted {
-            let reason = self.backend_reason(Backend::Camera);
+            let reason = self
+                .camera
+                .as_ref()
+                .map(|c| match c.status() {
+                    CameraStatus::Unavailable(r) => r,
+                    _ => "The camera stopped returning frames.".into(),
+                })
+                .unwrap_or_else(|| "The camera closed unexpectedly.".into());
+            self.camera = None;
+            self.camera_present = false;
+            self.camera_problem = Some(reason.clone());
+            self.warmup_calibrating = false;
             self.scan = None;
             self.phase = Phase::Idle;
             self.pending_calibration = false;
@@ -712,6 +793,7 @@ impl SwatchlightApp {
 
     fn advance(&mut self, now: Instant) {
         match self.phase {
+            Phase::Warmup => self.update_warmup(now),
             Phase::Hold => {
                 if now
                     .saturating_duration_since(self.phase_started)
@@ -744,6 +826,61 @@ impl SwatchlightApp {
             }
             Phase::Idle => {}
         }
+    }
+
+    /// Open the webcam only for a measurement. It stays dark while Idle and is
+    /// closed as soon as the scan ends, is cancelled, or the window is hidden.
+    fn begin_camera_warmup(&mut self, calibrating: bool, now: Instant) {
+        self.camera = None;
+        self.camera = Some(CameraHandle::spawn());
+        self.phase = Phase::Warmup;
+        self.phase_started = now;
+        self.warmup_calibrating = calibrating;
+        self.pending_calibration = false;
+        self.note = None;
+        self.flash = None;
+        self.chip = None;
+        self.pending_result = None;
+        self.fade_bg_to(PAGE, 0.2, now);
+        self.sounds.tick();
+    }
+
+    fn update_warmup(&mut self, now: Instant) {
+        if now
+            .saturating_duration_since(self.phase_started)
+            .as_secs_f32()
+            > 8.0
+        {
+            self.fail_warmup("The camera did not start within eight seconds.".into(), now);
+            return;
+        }
+        let status = self.camera.as_ref().map(|c| c.status());
+        match status {
+            Some(CameraStatus::Starting) => {}
+            Some(CameraStatus::Ready { .. }) => {
+                let calibrating = self.warmup_calibrating;
+                self.warmup_calibrating = false;
+                self.start_glow_scan(Backend::Camera, calibrating, now);
+            }
+            Some(CameraStatus::Unavailable(reason)) => self.fail_warmup(reason, now),
+            None => self.fail_warmup("The camera did not open.".into(), now),
+        }
+    }
+
+    fn fail_warmup(&mut self, reason: String, now: Instant) {
+        self.camera = None;
+        self.camera_present = false;
+        self.camera_problem = Some(reason.clone());
+        self.phase = Phase::Idle;
+        self.warmup_calibrating = false;
+        self.pending_calibration = false;
+        self.fade_bg_to(PAGE, 0.3, now);
+        self.note = Some(Note {
+            title: "Camera glow couldn’t start".into(),
+            sub: format!("{reason} Press Space to try again, or choose another capture mode."),
+            until: now + Duration::from_secs(6),
+        });
+        self.sounds.fail();
     }
 
     fn update_scan(&mut self, now: Instant) {
@@ -805,6 +942,8 @@ impl SwatchlightApp {
             self.phase = Phase::Idle;
             return;
         };
+        // The three phases are in memory now; release the webcam immediately.
+        self.camera = None;
         let calibrating = scan.calibrating;
         let reference_camera = self.state.camera_ref_linear.unwrap_or(DEFAULT_CAMERA_REF);
         let reference_sensor = self.state.sensor_ref_xyz;
@@ -946,6 +1085,8 @@ impl SwatchlightApp {
         self.scan = None;
         self.pending_result = None;
         self.phase = Phase::Idle;
+        self.warmup_calibrating = false;
+        self.camera = None;
         self.pending_calibration = false;
         self.fade_bg_to(PAGE, 0.30, now);
         self.flash("Reading cancelled", now);
@@ -1013,7 +1154,10 @@ impl SwatchlightApp {
                 // Space can start the calibration scan directly.
                 self.start_glow_scan(Backend::Sensor, true, now);
             }
-            Backend::Camera | Backend::Sensor => {
+            Backend::Camera => {
+                self.begin_camera_warmup(self.pending_calibration, now);
+            }
+            Backend::Sensor => {
                 self.start_glow_scan(backend, self.pending_calibration, now);
             }
         }
@@ -1210,7 +1354,7 @@ impl SwatchlightApp {
                 } else {
                     // Esc hides to the tray so the global shortcut keeps working.
                     // Ctrl+Q or the tray menu really quits.
-                    self.hide_to_tray(ctx);
+                    self.hide_to_tray(ctx, now);
                 }
             }
             Action::Quit => {
@@ -1290,7 +1434,7 @@ impl SwatchlightApp {
             return;
         }
         match self.phase {
-            Phase::Hold | Phase::Scan => {
+            Phase::Warmup | Phase::Hold | Phase::Scan => {
                 if esc {
                     actions.push(Action::CancelReading);
                 }
@@ -1837,7 +1981,7 @@ impl SwatchlightApp {
                     None => INK,
                 };
             }
-            Phase::Hold => {
+            Phase::Warmup | Phase::Hold => {
                 painter.rect_filled(rect, 0.0, Color32::WHITE);
                 background_ink = INK;
             }
@@ -1986,6 +2130,28 @@ impl SwatchlightApp {
                 }
                 self.draw_flash(painter, rect, now, ink, 92.0);
             }
+            Phase::Warmup => {
+                let age = now
+                    .saturating_duration_since(self.phase_started)
+                    .as_secs_f32();
+                ui::draw_text(
+                    painter,
+                    Pos2::new(cx, prompt_y - 8.0),
+                    Align2::CENTER_CENTER,
+                    "Starting the camera…",
+                    25.0,
+                    Weight::SemiBold,
+                    INK,
+                );
+                self.draw_progress(
+                    painter,
+                    rect,
+                    prompt_y + 42.0,
+                    (0.18 + 0.12 * (age * 6.0).sin()).clamp(0.04, 1.0),
+                    None,
+                    false,
+                );
+            }
             Phase::Hold => {
                 let age = now
                     .saturating_duration_since(self.phase_started)
@@ -2067,7 +2233,7 @@ impl SwatchlightApp {
         match backend {
             Backend::Camera => (
                 "Hold something against the top of the screen",
-                "Press Space, then hold it flat right where it glows.\nYour webcam reads the bounce; the camera light is on.",
+                "Press Space, then hold it flat right where it glows.\nThe webcam opens only for the scan; its light is on then.",
                 "Measure now",
             ),
             Backend::Sensor => {
@@ -2893,7 +3059,7 @@ impl SwatchlightApp {
                     "It bounces back its own color.",
                     "Your webcam reads that light; a black frame takes the room out.",
                 ],
-                "A webcam is on for this mode. Auto exposure and white balance vary by camera, so press W and hold up plain white paper to teach Swatchlight this PC’s white. Inspired by nocamera by Cody Collier · a90.com/nocamera.",
+                "A webcam opens only while a measurement runs, then closes again. Auto exposure and white balance vary by camera, so press W and hold up plain white paper to teach Swatchlight this PC’s white. Inspired by nocamera by Cody Collier · a90.com/nocamera.",
             ),
             Backend::Sensor => (
                 ["X", "Y", "Z"],
@@ -3093,7 +3259,8 @@ impl SwatchlightApp {
             format!("Using {}", active.label())
         };
         let cam_status_text = match &cam_handle_status {
-            None => "Starts when chosen".to_string(),
+            None if self.camera_present => "Ready · opens on Measure".to_string(),
+            None => "Unavailable".to_string(),
             Some(CameraStatus::Starting) => "Starting…".to_string(),
             Some(CameraStatus::Ready { .. }) => {
                 if cam_cal {
@@ -3124,7 +3291,7 @@ impl SwatchlightApp {
             (
                 PreferredMode::Camera,
                 "Camera glow",
-                "Use the webcam as a light sensor while the screen shines white. The camera indicator is on.".into(),
+                "Use the webcam as a light sensor while the screen shines white. It opens only during a measurement; the indicator is on then.".into(),
                 cam_status_text,
             ),
             (
@@ -3342,6 +3509,15 @@ fn deck_n_for_width(w: f32) -> usize {
 impl eframe::App for SwatchlightApp {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         let now = Instant::now();
+        if self.main_hwnd.is_none() {
+            if let Some(hwnd) = platform::find_main_window() {
+                let raw = hwnd.0 as isize;
+                self.main_hwnd = Some(raw);
+                if let Some(resident) = &self.resident {
+                    resident.set_main_window(raw);
+                }
+            }
+        }
         ctx.request_repaint_after(if self.hidden && self.dev.is_none() {
             Duration::from_secs(3600)
         } else {
@@ -3355,7 +3531,7 @@ impl eframe::App for SwatchlightApp {
         let close_requested = ctx.input(|i| i.viewport().close_requested());
         if close_requested && !self.quit_requested {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.hide_to_tray(ctx);
+            self.hide_to_tray(ctx, now);
         }
         self.handle_resident_commands(ctx, now);
         let ctrl_q = ctx.input(|i| !i.modifiers.alt && i.modifiers.ctrl && i.key_pressed(Key::Q));
@@ -3412,7 +3588,7 @@ impl eframe::App for SwatchlightApp {
             && now.saturating_duration_since(self.started) >= Duration::from_millis(500)
         {
             self.hidden_once = true;
-            self.hide_to_tray(ctx);
+            self.hide_to_tray(ctx, now);
         }
     }
 }

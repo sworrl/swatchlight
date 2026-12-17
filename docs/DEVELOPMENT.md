@@ -73,9 +73,15 @@ Screenshots are taken at the physical resolution of the display (3840 × 2400 on
 
 `Resident::start` runs a small Win32 message loop on its own thread. It creates a hidden `SwatchlightResidentWindow`, registers `Ctrl+Alt+Shift+C` with `RegisterHotKey`, adds resource icon `#1` through `Shell_NotifyIconW`, and handles the tray callback and popup menu. Commands (`Open`, `Measure`, `Quit`) cross to the egui thread through a `Mutex<VecDeque<_>>`; the helper calls `Context::request_repaint` after revealing the main window with `ShowWindow`/`SetForegroundWindow`. This explicit reveal matters because winit may not schedule a hidden window for redraw.
 
-Closing the main window, `Alt+F4`, or pressing Esc from the main screen cancels the close request and hides via `ShowWindow(SW_HIDE)`. `quit_requested` bypasses that interception for Ctrl+Q and the tray's Quit item. While hidden, the app requests repaints only once an hour and sleeps otherwise; the resident helper wakes it. `--tray` hides after the first frame, which gives the app a brief startup flash, but avoids winit visibility-state surprises. The installer no longer creates a startup shortcut (see the release checklist).
+Closing the main window, `Alt+F4`, or pressing Esc from the main screen cancels the close request and hides to the tray. `quit_requested` bypasses that interception for Ctrl+Q and the tray's Quit item. While hidden, the app requests repaints only once an hour and sleeps otherwise; the resident helper wakes it. `--tray` hides after the first frame, which gives the app a brief startup flash but avoids winit visibility-state surprises. The installer does not create a startup shortcut (see the release checklist).
 
-The helper was tested by finding `SwatchlightResidentWindow` and posting `WM_HOTKEY` (`wParam = 0x5A57`) while the main window was hidden. Both the hotkey registration and tray `NIM_ADD` reported success on the build PC. On a PC where the shortcut is already owned by another program, the Capture mode screen reports that fact.
+**Do not hide with only `ShowWindow(SW_HIDE)` or `Visible(false)`.** With this winit/eframe/OpenGL combination on Windows, the event loop spins at 100% CPU while hidden. The working sequence is: send `ViewportCommand::Minimized(true)`, wait about 180 ms for winit to process it, then hide the native window only if it is still minimized (`hide_after_minimize_later`). If a hotkey restored it during that short delay, `IsIconic` is false and the delayed helper does nothing. The helper's `show_window_handle` restores and foregrounds the cached main HWND; the app then sends `Visible(true)` and `Focus`. In 0.1.1, hiding via Esc/`--tray` measured 0.00 CPU seconds over two seconds, and a real `keybd_event` Ctrl+Alt+Shift+C restored it. Posting `WM_HOTKEY` (`wParam = 0x5A57`) to `SwatchlightResidentWindow` is useful for tests.
+
+**One copy only.** `platform::acquire_single_instance` creates `Local\Swatchlight.SingleInstance.v1`. A second launch posts `SHOW_EXISTING_MSG` to the helper window and exits; the owner reveals and foregrounds its window. `Resident::set_main_window` caches the exact HWND from the running instance, so hotkey reveals never depend on `FindWindow("Swatchlight")` once set. Before 0.1.1, multiple copies each held a camera or tried to register the same hotkey, and title-based lookup could hide/reveal the wrong copy; that was the cause of hung cameras and dead hotkeys.
+
+**Camera lifetime.** The camera is enumerated with `nokhwa::query` at startup but never opened there. Pressing Measure creates `CameraHandle::spawn()` and enters `Phase::Warmup`; when the first frame is ready, the normal hold/scan begins. `finish_scan`, `cancel_reading`, hiding, or an error drops the handle. `CameraHandle::drop` sets the stop flag and waits at most 350 ms for the worker to close Media Foundation, then detaches instead of blocking the UI. `camera_present` remembers the hardware exists so idle/Mode UI still reports Camera glow as ready; after a real failure Auto falls back to Screen. Thread count evidence: 16 threads idle, 21 during capture, back to 16 after the result.
+
+The helper was tested with both a posted `WM_HOTKEY` (`wParam = 0x5A57`) and a real `keybd_event` Ctrl+Alt+Shift+C while the main window was hidden. Both the hotkey registration and tray `NIM_ADD` reported success on the build PC. On a PC where the shortcut is already owned by another program, the Capture mode screen reports that fact.
 
 ## Hardware notes
 
@@ -91,7 +97,7 @@ The process is per-monitor-v2 DPI aware. `capture_rect` BitBlts the monitor rect
 
 Only the monitor containing the Swatchlight window is captured. That is deliberate in v0.1: supporting monitors with different DPI scaling needs a coordinate-space per monitor and a second overlay window, which is not yet implemented.
 
-## Release checklist (used for v0.1.0)
+## Release checklist (used for v0.1.1)
 
 1. `cargo fmt --all -- --check`, `cargo test --locked`, `cargo build --release --locked`.
 2. Copy `target\release\swatchlight.exe` to `dist\Swatchlight.exe`.
@@ -104,8 +110,8 @@ Only the monitor containing the Swatchlight window is captured. That is delibera
    ```
 4. Build and sign the installer: `pwsh -File scripts\build-installer.ps1 -SkipBuild`, then `Set-AuthenticodeSignature` on `dist\Swatchlight-Setup.exe` with the same certificate and timestamp.
 5. Run a custom Microsoft Defender scan (`MpCmdRun.exe -Scan -ScanType 3 -File … -DisableRemediation`) on **both** release files, then silently install the fresh installer (`/VERYSILENT /SUPPRESSMSGBOXES /NORESTART`) and wait a few seconds. Confirm no new `Get-MpThreatDetection` entry appears for them. Do not add Startup-folder shortcuts from the installer: on the build PC that tripped Defender's `Trojan:Win32/Bearfoos.A!ml` heuristic and caused the setup file to be blocked after it ran. Rebuilding/re-signing the installer without that write scanned clean. Never disable or exclude Defender to make a release install; change the artifact instead.
-6. Test launch from `%LOCALAPPDATA%\Programs\Swatchlight\Swatchlight.exe`, from the Start Menu shortcut, and with `--tray` + a posted `WM_HOTKEY` while hidden. Confirm `unins000.exe /VERYSILENT` removes the files and shortcuts.
+6. Test launch from `%LOCALAPPDATA%\Programs\Swatchlight\Swatchlight.exe`, from the Start Menu shortcut, and with `--tray` + a real Ctrl+Alt+Shift+C (`keybd_event`) while hidden. Check hidden CPU over two seconds is ~0, launch a duplicate copy and confirm one process remains, run one Camera glow measurement and confirm worker threads vanish afterward, then confirm `unins000.exe /VERYSILENT` removes the files and shortcuts.
 7. Export only the public certificate, create `SHA256SUMS.txt`, publish the executable, installer, certificate, checksums, and source as a GitHub release, and tag the matching commit.
 8. Test on a clean Windows profile where applicable. This PC's certificate is not publicly trusted; never upload the private key or `.pfx`.
 
-The app version and Win32 `VERSIONINFO` block are both `0.1.0`. Bump `Cargo.toml`, `assets/swatchlight.rc` (`FILEVERSION` / `PRODUCTVERSION` and string fields), and the release tag together.
+The app version and Win32 `VERSIONINFO` block are both `0.1.1`. Bump `Cargo.toml`, `assets/swatchlight.rc` (`FILEVERSION` / `PRODUCTVERSION` and string fields), and the release tag together.

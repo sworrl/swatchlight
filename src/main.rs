@@ -16,6 +16,18 @@ mod ui;
 
 fn main() -> eframe::Result<()> {
     platform::become_dpi_aware();
+    match platform::acquire_single_instance() {
+        platform::SingleInstance::Owner(handle) => {
+            // Kept for the lifetime of the process; Windows releases it on exit.
+            let _instance_handle = handle;
+        }
+        platform::SingleInstance::AlreadyRunning => {
+            // A second launch (Start Menu, pinned shortcut, etc.) just reveals
+            // the running instance instead of opening another camera/hotkey.
+            platform::signal_existing_instance();
+            return Ok(());
+        }
+    }
     let state = config::AppState::load();
     let icon = platform::load_icon();
 
