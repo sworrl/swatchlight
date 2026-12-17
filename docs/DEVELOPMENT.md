@@ -9,6 +9,7 @@ Swatchlight is a single Rust binary built around `eframe`/`egui` (glow backend),
 | `src/main.rs` | DPI awareness, window creation, eframe entry point |
 | `src/app.rs` | State machine, keyboard handling, all five screens, capture-mode logic |
 | `src/camera.rs` | Webcam worker and central-region averaging |
+| `src/infrared.rs` | Windows Hello IR sensor-camera worker (Media Foundation, native L8 frames) |
 | `src/sensor.rs` | Windows `LightSensor` chromaticity wrapper |
 | `src/scan.rs` | Pure white → black → white math and rejection rules |
 | `src/color.rs` | sRGB/OKLab/OKLCH, XYZ, calibration, contrast-aware ink |
@@ -79,7 +80,9 @@ Closing the main window, `Alt+F4`, or pressing Esc from the main screen cancels 
 
 **One copy only.** `platform::acquire_single_instance` creates `Local\Swatchlight.SingleInstance.v1`. A second launch posts `SHOW_EXISTING_MSG` to the helper window and exits; the owner reveals and foregrounds its window. `Resident::set_main_window` caches the exact HWND from the running instance, so hotkey reveals never depend on `FindWindow("Swatchlight")` once set. Before 0.1.1, multiple copies each held a camera or tried to register the same hotkey, and title-based lookup could hide/reveal the wrong copy; that was the cause of hung cameras and dead hotkeys.
 
-**Camera lifetime.** The camera is enumerated with `nokhwa::query` at startup but never opened there. Pressing Measure creates `CameraHandle::spawn()` and enters `Phase::Warmup`; when the first frame is ready, the normal hold/scan begins. `finish_scan`, `cancel_reading`, hiding, or an error drops the handle. `CameraHandle::drop` sets the stop flag and waits at most 350 ms for the worker to close Media Foundation, then detaches instead of blocking the UI. `camera_present` remembers the hardware exists so idle/Mode UI still reports Camera glow as ready; after a real failure Auto falls back to Screen. Thread count evidence: 16 threads idle, 21 during capture, back to 16 after the result.
+**Camera lifetime.** The camera is enumerated with `nokhwa::query` at startup but never opened there. Pressing Measure creates `CameraHandle::spawn()` and `IrHandle::spawn()`, then enters `Phase::Warmup`. When RGB is ready the app enters `Phase::Aiming`; the viewfinder shows the mirrored RGB frame, IR picture-in-picture, brackets over the measurement ROI and a progress ring. RGB and IR frame-to-frame motion is measured on normalized 24 × 24 luma thumbnails of the ROI, so a global brightness/exposure shift is not treated as movement. After 1.0 s below both thresholds the app enters `Hold` → `Scan` automatically; Space during Aiming starts the scan immediately. A failed scan with `ScanProblem::Moved` returns to Aiming with the camera session still open (two automatic retries), resetting the motion history. Success, `TooDark`, exhausted retries, Esc, hiding, or a 25-second aiming timeout drops the handles. `CameraHandle::drop` and `IrHandle::drop` set a stop flag and wait at most 350 ms, then detach instead of blocking the UI. `camera_present` remembers the hardware exists so idle/Mode UI still reports Camera glow as ready; after a real failure Auto falls back to Screen. Thread count evidence: 0.1.1 had 16 threads idle, 21 during RGB capture, 16 after the result; the installed 0.1.2 build had 16 idle, 25 while aiming with RGB+IR, and 16 again after cancel + hide, with 0.00 hidden CPU seconds over two seconds.
+
+**Windows Hello IR access.** The IR camera is `USB\VID_04F2&PID_B865&MI_02` on the build PC. Its ordinary `KSCATEGORY_VIDEO_CAPTURE` interfaces are disabled by Windows, while `KSCATEGORY_SENSOR_CAMERA` (`{24e552d7-6523-47f7-a647-d3465bf1f5ca}`) is enabled. With `MFEnumDeviceSources`, set `MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE` to `MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID` and also set `MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_CATEGORY` to the sensor-camera GUID. This is the same category-selection mechanism Chromium uses to expose Windows Hello IR cameras; no private ioctl, Windows Hello face template, biometric API, or custom driver is involved. On this machine `GetNativeMediaType(0)` is `MFVideoFormat_L8` at 640 × 360, 15 fps; setting RGB32/NV12 fails in the source reader, so the worker keeps the native L8 media type. Do not convert/display raw L8 as RGB directly: the UI stretches its min/max range for the small grayscale inset. If enumeration/activation fails, `IrStatus::Unavailable` is advisory and aiming continues with RGB only. While aiming, compare the RGB ROI and IR ROI motion thresholds (`AIM_RGB_STABLE = 0.20`, `AIM_IR_STABLE = 0.45`; z-scored mean absolute thumbnail difference). These were calibrated against static room frames in debug (`rgb` about 0.04–0.18, `ir` about 0.10–0.29) and are not a physical-accuracy guarantee. `tools/ir_probe` is an ignored developer probe (do not commit it); delete any captured IR frames — they are ordinary camera images.
 
 The helper was tested with both a posted `WM_HOTKEY` (`wParam = 0x5A57`) and a real `keybd_event` Ctrl+Alt+Shift+C while the main window was hidden. Both the hotkey registration and tray `NIM_ADD` reported success on the build PC. On a PC where the shortcut is already owned by another program, the Capture mode screen reports that fact.
 
@@ -97,7 +100,7 @@ The process is per-monitor-v2 DPI aware. `capture_rect` BitBlts the monitor rect
 
 Only the monitor containing the Swatchlight window is captured. That is deliberate in v0.1: supporting monitors with different DPI scaling needs a coordinate-space per monitor and a second overlay window, which is not yet implemented.
 
-## Release checklist (used for v0.1.1)
+## Release checklist (used for v0.1.2)
 
 1. `cargo fmt --all -- --check`, `cargo test --locked`, `cargo build --release --locked`.
 2. Copy `target\release\swatchlight.exe` to `dist\Swatchlight.exe`.
@@ -114,4 +117,4 @@ Only the monitor containing the Swatchlight window is captured. That is delibera
 7. Export only the public certificate, create `SHA256SUMS.txt`, publish the executable, installer, certificate, checksums, and source as a GitHub release, and tag the matching commit.
 8. Test on a clean Windows profile where applicable. This PC's certificate is not publicly trusted; never upload the private key or `.pfx`.
 
-The app version and Win32 `VERSIONINFO` block are both `0.1.1`. Bump `Cargo.toml`, `assets/swatchlight.rc` (`FILEVERSION` / `PRODUCTVERSION` and string fields), and the release tag together.
+The app version and Win32 `VERSIONINFO` block are both `0.1.2`. Bump `Cargo.toml`, `assets/swatchlight.rc` (`FILEVERSION` / `PRODUCTVERSION` and string fields), and the release tag together.

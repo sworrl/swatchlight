@@ -8,6 +8,7 @@ mod color;
 mod config;
 mod dev;
 mod hotkey;
+mod infrared;
 mod platform;
 mod scan;
 mod sensor;

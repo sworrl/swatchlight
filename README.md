@@ -1,6 +1,6 @@
 # Swatchlight
 
-**A screen-as-a-lamp color picker for Windows.** Hold something against the top of your screen, press Space, and get its color as a hex code, RGB, or OKLCH — with a precise screen eyedropper for any PC that cannot do the glow trick.
+**A screen-as-a-lamp color picker for Windows.** Hold something against the top of your screen, line it up in the live target, and get its color as a hex code, RGB, or OKLCH — with a precise screen eyedropper for any PC that cannot do the glow trick.
 
 [![License: AGPL v3](https://img.shields.io/badge/license-AGPL--3.0-or--later-2b2b2e.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-stable-dea584.svg)](https://www.rust-lang.org/)
@@ -35,14 +35,17 @@ Prefer no installer? `Swatchlight.exe` is also attached as a portable single-fil
 
 ### Camera glow
 
-1. Put the object you want to sample **flat against the top centre of the screen, just under the webcam**, where the light glows. A matte surface works best.
-2. Press **Space** (or click **Measure now**) while holding it there. Keep it still for about three seconds.
-3. The webcam opens only for this measurement and closes as soon as the scan ends. The screen shows white, blinks black once, then shows white again. The black frame measures the room’s own light and it is subtracted from the two white frames.
-4. The new color fills the screen and is copied to the clipboard. Press **Space** for the next one.
+1. Press **Space**, click **Measure now**, or use **Ctrl+Alt+Shift+C**. The webcam opens for this measurement only and shows a live, mirrored viewfinder in the lower half of the screen. Two small brackets mark the exact region the color is sampled from; a small **IR** inset shows the Windows Hello infrared sensor’s view.
+2. Hold the object **flat against the top centre of the screen, just under the webcam**, and line it up with the brackets. A matte surface works best. The white ring in the middle fills as the RGB and IR views stay still and the object is held steady.
+3. When the ring is full, Swatchlight starts the scan by itself — no second keypress. **Space** starts it immediately if you don’t want to wait. Keep the object still until the screen has done its white → black → white pass (about three seconds).
+4. If the object moves mid-scan, Swatchlight does not send you back to the start: the viewfinder reappears, the ring refills, and the scan retries automatically (up to two extra attempts). If you cancel, wait 25 seconds without locking on, or nothing bright enough comes back, the camera closes again and the idle screen tells you what happened.
+5. After a successful scan the new color fills the screen and is copied to the clipboard. The webcam and IR sensor close before the result appears. Press **Space** for the next one.
 
 ![A measured color](docs/assets/result.png)
 
-Webcam auto-exposure and white balance vary between models, and a webcam is not a calibrated colorimeter. For better results, press **W**, hold up **plain white paper** at the same spot, and let one scan finish. Swatchlight remembers that white reference in `%APPDATA%\Swatchlight\state.json`. Camera glow is an approximation designed for designers and tinkerers, not a replacement for a spectrophotometer.
+Webcam auto-exposure and white balance vary between models, and a webcam is not a calibrated colorimeter. For better results, press **W**, hold up **plain white paper** in the same target, and let the ring fill and the scan finish. Swatchlight remembers that white reference in `%APPDATA%\Swatchlight\state.json`; until then the Camera glow idle screen reminds you to press **W** first.
+
+**Windows Hello IR targeting.** Swatchlight now uses the IR camera that sits beside the RGB camera on Windows Hello webcams. It is enumerated through the public Windows Media Foundation **sensor-camera** class — the same class browsers use for IR cameras — not through Windows Hello face data or a private driver. On the build PC it is a Chicony `USB\VID_04F2&PID_B865&MI_02` sensor exposing 640×360 8-bit luminance at 15 fps. Swatchlight opens it only for the same short targeting session as the RGB camera, uses it for the picture-in-picture view and frame-to-frame stillness check, and closes it when the session ends. If IR is busy or absent, targeting still works with RGB alone. No face templates, biometric credentials, or Hello sign-in is involved.
 
 ### Light sensor (camera off)
 
@@ -51,7 +54,7 @@ This is the closest Windows equivalent to nocamera’s approach. The screen ligh
 - Requires **Windows 11 24H2 or later** and a device whose ambient-light sensor actually exposes **Chromaticity**. Plenty of laptops report brightness only (lux), and desktops usually have no sensor at all. Capture mode shows **Unavailable** in those cases, and Auto falls through to the next option.
 - The first time you use it, Swatchlight asks for a white reference. Hold white paper to the screen and press **Space**. Press **W** at any time to set it again.
 - This path uses the public Windows sensor API, not a private driver. That makes it portable across PCs but dependent on vendors implementing colour chromaticity.
-- **Testing note:** light-sensor mode compiles and its math/state is unit-tested, but the PC used to build v0.1.1 reports no colour light sensor. This backend has not yet been validated against real colour-sensor hardware. If yours has one, feedback is very welcome.
+- **Testing note:** light-sensor mode compiles and its math/state is unit-tested, but the PC used to build v0.1.2 reports no colour light sensor. This backend has not yet been validated against real colour-sensor hardware. If yours has one, feedback is very welcome.
 
 ### Screen eyedropper
 
@@ -107,7 +110,7 @@ Get-FileHash .\Swatchlight.exe -Algorithm SHA256
 - No network code, telemetry, analytics, accounts, or auto-update.
 - No startup entry, scheduled task, or Startup-folder item. The installer only copies files and creates shortcuts; Swatchlight is resident in the tray only after you launch it.
 - History, format choice, calibration values, and capture-mode preference are stored in `%APPDATA%\Swatchlight\state.json` unless `SWATCHLIGHT_STATE_DIR` overrides the directory.
-- **Camera glow** opens the webcam only while a measurement is running (starting camera → white/black/white scan) and closes it when the scan ends, fails, is cancelled, or Swatchlight is hidden. It stays dark while idle, the result is showing, or history is open. **Light sensor** and **Screen eyedropper** do not touch the webcam. The audio cues are generated in memory.
+- **Camera glow** opens the RGB webcam and, when present, the Windows Hello IR sensor only while a measurement session is running (starting camera → live aiming → white/black/white scan). Both close when the scan ends, fails, is cancelled or times out, or Swatchlight is hidden. They stay off while idle, the result is showing, or history is open. Viewfinder frames exist only in memory during that session and are never written to disk. **Light sensor** and **Screen eyedropper** do not touch either camera. The audio cues are generated in memory.
 - Screen eyedropper copies the current monitor into memory for the duration of the overlay and does not write it to disk. As with any screenshot tool, choose your moment if sensitive content is visible. Normal usage never captures the screen otherwise.
 
 ## How it works
@@ -118,6 +121,7 @@ screen black ──▶ room light ──┘
 ```
 
 - **Camera:** a small worker thread opens the first real webcam (virtual cameras are skipped unless no other exists), picks a smooth mode such as 640×480 at 30 fps, averages a central region, converts sRGB to linear light, and records the last part of each white/black/white phase. A scan is rejected if too little light returns or if the two white frames differ by more than about 38% (movement).
+- **IR targeting:** a second worker enumerates Media Foundation devices with `MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_CATEGORY = KSCATEGORY_SENSOR_CAMERA`, opens the native L8 stream, and publishes frames only while aiming. The viewfinder averages the RGB and IR luminance in the target rectangle into tiny normalized thumbnails; subtracting each thumbnail’s mean and dividing by its contrast makes the stillness check insensitive to auto-exposure shifts. The ring fills after 1.0 second below the motion threshold; while it is not locked the timer resets. The exact same RGB rectangle (28–72% of width, 28–78% of height) is the color sample region, so the brackets describe what is really measured.
 - **Light sensor:** XYZ is built from lux + xy (`X = lux·x/y`, `Y = lux`, `Z = lux·(1−x−y)/y`), sampled during white → black → white. A calibrated XYZ white reference is required so brightness in lux does not distort the result. If the two white frames disagree by more than 30%, the scan is rejected.
 - **Color:** reflected light is divided channel-wise by the white reference. Readings brighter than white are scaled down together so hue is preserved instead of clipping. A contrast-aware ink picks dark or near-white text so every result stays legible. UI is custom-drawn with egui/glow; no WebView or browser is involved.
 - **Resident helper:** a small Win32 message window owns the tray icon and `RegisterHotKey`; it wakes the egui thread with the hotkey/tray command. Closing the main window or pressing Esc hides it instead of ending the process. A named single-instance mutex ensures only one copy can own the camera and shortcut. No service or background process runs when Swatchlight is not open.
@@ -147,13 +151,14 @@ pwsh -File scripts\build-installer.ps1 -SkipBuild
 
 ### Hardware tested
 
-- Built-in Chicony USB 2.0 webcam: Camera glow flow, white/black/white scan, pour animation, history, and clipboard verified end to end on the build PC. It was pointed at the room rather than a physical swatch, so **physical color accuracy was not measured** here.
+- Built-in Chicony USB 2.0 webcam: Camera glow flow, white/black/white scan, pour animation, history, and clipboard verified end to end on the build PC. The scan was pointed at the room rather than a physical swatch, so **physical color accuracy was not measured** here.
+- 0.1.2 targeting checks on the build PC: direct Media Foundation access to the Windows Hello IR sensor returned 640×360 L8 frames at 15 fps concurrently with the RGB stream; the IR inset appeared in the viewfinder. With a static scene both motion scores stayed below threshold, the ring filled, and the scan started without a keypress. After a failed scan, the viewfinder and ring re-armed and a second scan started without a keypress. The installed build went from 16 threads idle to 25 while aiming with both streams, then back to 16 after cancel + hide, still at 0.00 hidden CPU seconds over two seconds. In the no-object check the scan returned “Nothing came back” or “It moved” and the cameras closed. The RGB-only path remains in the code; the IR stream is optional. The motion thresholds still benefit from real held-object trials.
 - Screen eyedropper: real GDI capture, frozen display, pixel sampling, keyboard/dev choose path, and resulting history entry verified.
 - Color ambient-light sensor: unavailable on the build PC; logic covered by unit tests only. See the note above.
 - Resident helper: `RegisterHotKey` registration succeeded and `Shell_NotifyIconW` added the tray icon on the build PC. A `WM_HOTKEY` was delivered to the resident window while Swatchlight was hidden; the window became visible, the screen eyedropper opened, and a color was kept. Esc-to-tray and hotkey wake were exercised. The tray right-click menu uses the same command queue.
 - Bugfix checks for 0.1.1: a real OS-level Ctrl+Alt+Shift+C keypress (via `keybd_event`, not just a posted message) revealed the hidden window and started a Camera glow measurement. A second launch exited and revealed the first instance (one process, no second camera). The tray-hidden process used **0.00 CPU seconds over two seconds**. Camera worker threads appeared only during capture and were gone after the result.
 - Installer: built with Inno Setup 6.7.3, silently installed on the build PC (exit 0), verified the installed executable's signature, the Start Menu folder and shortcuts, and the uninstall registry entry. An uninstall removed the folder and shortcuts. Both release files were re-scanned with Microsoft Defender before publishing.
-- 30 unit tests cover color conversion, ink contrast, scan subtraction/drift rejection, format strings, camera ROI, settings round-trips, glow/loupe rendering properties, camera privacy choice, sound headers, and CLI-independent state math.
+- 34 unit tests cover color conversion, ink contrast, scan subtraction/drift rejection, format strings, camera ROI, settings round-trips, glow/loupe rendering properties, camera privacy choice, sound headers, CLI-independent state math, and exposure-insensitive RGB/IR targeting motion math.
 
 ## Credits, name, and license
 

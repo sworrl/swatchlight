@@ -12,14 +12,15 @@ use crate::color::{
 use crate::config::{AppState, Pick, PreferredMode};
 use crate::dev::{self, DevHarness, DevStep};
 use crate::hotkey::{HotkeyInfo, Resident, ResidentCommand, HOTKEY_LABEL};
+use crate::infrared::{IrFrame, IrHandle, IrStatus};
 use crate::platform::{self};
 use crate::scan::{ScanData, ScanKind, ScanProblem, ScanSummary};
 use crate::sensor::{LightSensorBackend, SensorReading, SensorStatus};
 use crate::sound::SoundBank;
 use crate::ui::{self, Weight, INK, PAGE, WARM};
 use eframe::egui::{
-    self, Align2, Color32, Context, CursorIcon, Id, Key, Painter, Pos2, Rect, Sense, Stroke,
-    StrokeKind, TextureHandle, TextureOptions, Ui, Vec2,
+    self, Align2, Color32, ColorImage, Context, CursorIcon, Id, Key, Painter, Pos2, Rect, Sense,
+    Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, Vec2,
 };
 use std::time::{Duration, Instant};
 
@@ -87,6 +88,7 @@ enum View {
 enum Phase {
     Idle,
     Warmup,
+    Aiming,
     Hold,
     Scan,
     Pour,
@@ -96,6 +98,7 @@ enum Phase {
 enum Action {
     HomeEscape,
     Measure,
+    CaptureNow,
     CancelReading,
     ToggleHistory,
     ToggleHow,
@@ -197,10 +200,35 @@ struct PickerState {
     loupe_py: usize,
 }
 
+const AIM_DWELL: f32 = 1.0;
+const AIM_TIMEOUT: f32 = 25.0;
+const AIM_GRID: usize = 24;
+const AIM_RGB_STABLE: f32 = 0.20;
+const AIM_IR_STABLE: f32 = 0.45;
+
+struct AimCtx {
+    started: Instant,
+    stable_since: Option<Instant>,
+    prev_rgb: Option<Vec<f32>>,
+    prev_ir: Option<Vec<f32>>,
+    last_rgb_seq: u64,
+    last_ir_seq: u64,
+    motion_rgb: f32,
+    motion_ir: f32,
+    retries: u8,
+    calibrating: bool,
+    preview: Option<TextureHandle>,
+    ir_preview: Option<TextureHandle>,
+    ir_available: bool,
+    after_move: bool,
+}
+
 pub struct SwatchlightApp {
     state: AppState,
     glow_tex: TextureHandle,
     camera: Option<CameraHandle>,
+    ir_camera: Option<IrHandle>,
+    aim: Option<AimCtx>,
     camera_present: bool,
     camera_name: Option<String>,
     camera_problem: Option<String>,
@@ -259,6 +287,8 @@ impl SwatchlightApp {
             state,
             glow_tex,
             camera: None,
+            ir_camera: None,
+            aim: None,
             camera_present,
             camera_name,
             camera_problem,
@@ -305,13 +335,18 @@ impl SwatchlightApp {
         if self.hidden {
             return;
         }
-        if matches!(self.phase, Phase::Warmup | Phase::Hold | Phase::Scan) {
+        if matches!(
+            self.phase,
+            Phase::Warmup | Phase::Aiming | Phase::Hold | Phase::Scan
+        ) {
             self.scan = None;
             self.pending_result = None;
             self.phase = Phase::Idle;
             self.pending_calibration = false;
             self.warmup_calibrating = false;
             self.camera = None;
+            self.ir_camera = None;
+            self.aim = None;
             self.fade_bg_to(PAGE, 0.25, now);
         }
         // Tell winit/eframe, not just Win32: a raw ShowWindow(SW_HIDE) leaves
@@ -501,6 +536,7 @@ impl SwatchlightApp {
             DevStep::Act(name) => {
                 let action = match name.as_str() {
                     "measure" => Some(Action::Measure),
+                    "capturenow" => Some(Action::CaptureNow),
                     "back" => Some(Action::Back),
                     "history" => Some(Action::ToggleHistory),
                     "how" => Some(Action::ToggleHow),
@@ -775,6 +811,8 @@ impl SwatchlightApp {
                 })
                 .unwrap_or_else(|| "The camera closed unexpectedly.".into());
             self.camera = None;
+            self.ir_camera = None;
+            self.aim = None;
             self.camera_present = false;
             self.camera_problem = Some(reason.clone());
             self.warmup_calibrating = false;
@@ -791,9 +829,10 @@ impl SwatchlightApp {
         }
     }
 
-    fn advance(&mut self, now: Instant) {
+    fn advance(&mut self, ctx: &Context, now: Instant) {
         match self.phase {
-            Phase::Warmup => self.update_warmup(now),
+            Phase::Warmup => self.update_warmup(ctx, now),
+            Phase::Aiming => self.update_aiming(ctx, now),
             Phase::Hold => {
                 if now
                     .saturating_duration_since(self.phase_started)
@@ -833,6 +872,8 @@ impl SwatchlightApp {
     fn begin_camera_warmup(&mut self, calibrating: bool, now: Instant) {
         self.camera = None;
         self.camera = Some(CameraHandle::spawn());
+        self.ir_camera = Some(IrHandle::spawn());
+        self.aim = None;
         self.phase = Phase::Warmup;
         self.phase_started = now;
         self.warmup_calibrating = calibrating;
@@ -845,7 +886,7 @@ impl SwatchlightApp {
         self.sounds.tick();
     }
 
-    fn update_warmup(&mut self, now: Instant) {
+    fn update_warmup(&mut self, _ctx: &Context, now: Instant) {
         if now
             .saturating_duration_since(self.phase_started)
             .as_secs_f32()
@@ -858,17 +899,149 @@ impl SwatchlightApp {
         match status {
             Some(CameraStatus::Starting) => {}
             Some(CameraStatus::Ready { .. }) => {
-                let calibrating = self.warmup_calibrating;
-                self.warmup_calibrating = false;
-                self.start_glow_scan(Backend::Camera, calibrating, now);
+                self.begin_aiming(now);
             }
             Some(CameraStatus::Unavailable(reason)) => self.fail_warmup(reason, now),
             None => self.fail_warmup("The camera did not open.".into(), now),
         }
     }
 
+    fn begin_aiming(&mut self, now: Instant) {
+        let calibrating = self.warmup_calibrating;
+        self.warmup_calibrating = false;
+        self.phase = Phase::Aiming;
+        self.phase_started = now;
+        self.scan = None;
+        self.note = None;
+        self.flash = None;
+        self.aim = Some(AimCtx {
+            started: now,
+            stable_since: None,
+            prev_rgb: None,
+            prev_ir: None,
+            last_rgb_seq: 0,
+            last_ir_seq: 0,
+            motion_rgb: 0.0,
+            motion_ir: 0.0,
+            retries: 0,
+            calibrating,
+            preview: None,
+            ir_preview: None,
+            ir_available: false,
+            after_move: false,
+        });
+        self.sounds.tick();
+    }
+
+    fn update_aiming(&mut self, ctx: &Context, now: Instant) {
+        let Some(mut aim) = self.aim.take() else {
+            self.phase = Phase::Idle;
+            return;
+        };
+        if now.saturating_duration_since(aim.started).as_secs_f32() > AIM_TIMEOUT {
+            self.camera = None;
+            self.ir_camera = None;
+            self.phase = Phase::Idle;
+            self.aim = None;
+            self.fade_bg_to(PAGE, 0.3, now);
+            self.note = Some(Note {
+                title: "The camera went back to sleep".into(),
+                sub: "Press Space or Ctrl+Alt+Shift+C when you’re ready to measure again.".into(),
+                until: now + Duration::from_secs(5),
+            });
+            self.sounds.tick();
+            return;
+        }
+
+        if let Some(sample) = self.camera.as_ref().and_then(|c| c.latest()) {
+            if sample.seq > aim.last_rgb_seq {
+                aim.last_rgb_seq = sample.seq;
+                let thumb = roi_luma_thumb(
+                    &sample.preview.rgba,
+                    sample.preview.width,
+                    sample.preview.height,
+                    AIM_GRID,
+                );
+                let motion = match &aim.prev_rgb {
+                    Some(prev) => mean_abs_diff(prev, &thumb),
+                    None => 0.0,
+                };
+                aim.motion_rgb = if aim.prev_rgb.is_some() {
+                    aim.motion_rgb * 0.45 + motion * 0.55
+                } else {
+                    0.0
+                };
+                aim.prev_rgb = Some(thumb);
+                let image = ColorImage::from_rgba_unmultiplied(
+                    [sample.preview.width, sample.preview.height],
+                    &sample.preview.rgba,
+                );
+                aim.preview = Some(ctx.load_texture("aim-rgb", image, TextureOptions::LINEAR));
+            }
+        }
+        if let Some(frame) = self.ir_camera.as_ref().and_then(|i| i.latest()) {
+            if frame.seq > aim.last_ir_seq {
+                aim.last_ir_seq = frame.seq;
+                let thumb = ir_luma_thumb(&frame, AIM_GRID);
+                let motion = match &aim.prev_ir {
+                    Some(prev) => mean_abs_diff(prev, &thumb),
+                    None => 0.0,
+                };
+                aim.motion_ir = if aim.prev_ir.is_some() {
+                    aim.motion_ir * 0.45 + motion * 0.55
+                } else {
+                    0.0
+                };
+                aim.prev_ir = Some(thumb);
+                aim.ir_available = true;
+                let mut rgb = Vec::with_capacity((frame.width * frame.height * 3) as usize);
+                let span = (frame.max.saturating_sub(frame.min)).max(1) as f32;
+                for &v in frame.data.iter() {
+                    let g = (((v.saturating_sub(frame.min)) as f32 / span) * 255.0)
+                        .clamp(0.0, 255.0) as u8;
+                    rgb.extend_from_slice(&[g, g, g]);
+                }
+                let image =
+                    ColorImage::from_rgb([frame.width as usize, frame.height as usize], &rgb);
+                aim.ir_preview = Some(ctx.load_texture("aim-ir", image, TextureOptions::LINEAR));
+            }
+        }
+        if let Some(ir) = &self.ir_camera {
+            if matches!(ir.status(), IrStatus::Unavailable(_)) {
+                aim.ir_available = false;
+                aim.prev_ir = None;
+            }
+        }
+        let locked =
+            aim.motion_rgb < AIM_RGB_STABLE && (!aim.ir_available || aim.motion_ir < AIM_IR_STABLE);
+        if locked {
+            let since = *aim.stable_since.get_or_insert(now);
+            if now.saturating_duration_since(since).as_secs_f32() >= AIM_DWELL {
+                let calibrating = aim.calibrating;
+                self.aim = Some(aim);
+                self.start_glow_scan(Backend::Camera, calibrating, now);
+                return;
+            }
+        } else {
+            aim.stable_since = None;
+        }
+        self.aim = Some(aim);
+    }
+
+    fn start_scan_from_aim(&mut self, now: Instant) {
+        if self.phase != Phase::Aiming {
+            return;
+        }
+        let Some(calibrating) = self.aim.as_ref().map(|a| a.calibrating) else {
+            return;
+        };
+        self.start_glow_scan(Backend::Camera, calibrating, now);
+    }
+
     fn fail_warmup(&mut self, reason: String, now: Instant) {
         self.camera = None;
+        self.ir_camera = None;
+        self.aim = None;
         self.camera_present = false;
         self.camera_problem = Some(reason.clone());
         self.phase = Phase::Idle;
@@ -942,8 +1115,6 @@ impl SwatchlightApp {
             self.phase = Phase::Idle;
             return;
         };
-        // The three phases are in memory now; release the webcam immediately.
-        self.camera = None;
         let calibrating = scan.calibrating;
         let reference_camera = self.state.camera_ref_linear.unwrap_or(DEFAULT_CAMERA_REF);
         let reference_sensor = self.state.sensor_ref_xyz;
@@ -967,6 +1138,43 @@ impl SwatchlightApp {
 
         match result {
             Err(problem) => {
+                // A transient movement should not throw the user back to the
+                // beginning. Keep the live camera session open, re-arm the
+                // targeting ring, and try the scan again automatically.
+                if scan.kind == ScanKind::Camera && matches!(problem, ScanProblem::Moved { .. }) {
+                    let rgb_seq = self.camera.as_ref().and_then(|c| c.latest()).map(|s| s.seq);
+                    let ir_seq = self
+                        .ir_camera
+                        .as_ref()
+                        .and_then(|i| i.latest())
+                        .map(|f| f.seq);
+                    if let Some(aim) = self.aim.as_mut() {
+                        if aim.retries < 2 {
+                            aim.retries += 1;
+                            aim.after_move = true;
+                            aim.stable_since = None;
+                            aim.prev_rgb = None;
+                            aim.prev_ir = None;
+                            aim.motion_rgb = 0.0;
+                            aim.motion_ir = 0.0;
+                            if let Some(seq) = rgb_seq {
+                                aim.last_rgb_seq = seq;
+                            }
+                            if let Some(seq) = ir_seq {
+                                aim.last_ir_seq = seq;
+                            }
+                            self.phase = Phase::Aiming;
+                            self.phase_started = now;
+                            self.pending_calibration = false;
+                            self.fade_bg_to(PAGE, 0.25, now);
+                            self.sounds.tick();
+                            return;
+                        }
+                    }
+                }
+                self.camera = None;
+                self.ir_camera = None;
+                self.aim = None;
                 self.phase = Phase::Idle;
                 self.pending_calibration = false;
                 self.fade_bg_to(PAGE, 0.35, now);
@@ -992,6 +1200,10 @@ impl SwatchlightApp {
                 self.sounds.fail();
             }
             Ok(summary) => {
+                // The three phases are in memory now; release both cameras.
+                self.camera = None;
+                self.ir_camera = None;
+                self.aim = None;
                 self.last_bounce = Some(LastBounce {
                     kind: scan.kind,
                     bounce: summary.bounce,
@@ -1087,6 +1299,8 @@ impl SwatchlightApp {
         self.phase = Phase::Idle;
         self.warmup_calibrating = false;
         self.camera = None;
+        self.ir_camera = None;
+        self.aim = None;
         self.pending_calibration = false;
         self.fade_bg_to(PAGE, 0.30, now);
         self.flash("Reading cancelled", now);
@@ -1362,6 +1576,7 @@ impl SwatchlightApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             Action::Measure => self.start_or_prime_reading(ctx, now),
+            Action::CaptureNow => self.start_scan_from_aim(now),
             Action::CancelReading => self.cancel_reading(now),
             Action::ToggleHistory => {
                 if self.view == View::History {
@@ -1437,6 +1652,14 @@ impl SwatchlightApp {
             Phase::Warmup | Phase::Hold | Phase::Scan => {
                 if esc {
                     actions.push(Action::CancelReading);
+                }
+                return;
+            }
+            Phase::Aiming => {
+                if esc {
+                    actions.push(Action::CancelReading);
+                } else if space || enter {
+                    actions.push(Action::CaptureNow);
                 }
                 return;
             }
@@ -1945,6 +2168,7 @@ impl SwatchlightApp {
         let h = rect.height();
         let cx = rect.center().x;
         let prompt_y = h * 0.56;
+        let active_y = h * 0.37;
         let background_ink;
         let mut scan_step = None;
 
@@ -1981,7 +2205,7 @@ impl SwatchlightApp {
                     None => INK,
                 };
             }
-            Phase::Warmup | Phase::Hold => {
+            Phase::Warmup | Phase::Aiming | Phase::Hold => {
                 painter.rect_filled(rect, 0.0, Color32::WHITE);
                 background_ink = INK;
             }
@@ -2136,27 +2360,93 @@ impl SwatchlightApp {
                     .as_secs_f32();
                 ui::draw_text(
                     painter,
-                    Pos2::new(cx, prompt_y - 8.0),
+                    Pos2::new(cx, active_y),
                     Align2::CENTER_CENTER,
                     "Starting the camera…",
                     25.0,
                     Weight::SemiBold,
                     INK,
                 );
-                self.draw_progress(
+                ui::paragraph(
+                    painter,
+                    Pos2::new(cx, active_y + 54.0),
+                    "Opening the webcam for this measurement only.",
+                    14.5,
+                    Weight::Regular,
+                    ui::rgba(INK, 0.64),
+                    (w - 2.0 * margin_x(w)).min(680.0),
+                );
+                self.draw_aim_viewfinder(painter, rect, active_y, None, None, age * 1.4, true);
+                self.draw_aim_hints(painter, rect, "ESC  Cancel");
+            }
+            Phase::Aiming => {
+                let (progress, title, sub) = match self.aim.as_ref() {
+                    Some(aim) => {
+                        let progress = aim
+                            .stable_since
+                            .map(|s| now.saturating_duration_since(s).as_secs_f32() / AIM_DWELL)
+                            .unwrap_or(0.0)
+                            .clamp(0.0, 1.0);
+                        let title = if aim.after_move {
+                            "Almost — hold still"
+                        } else if aim.calibrating {
+                            "Hold plain white paper in the target"
+                        } else if aim.stable_since.is_some() {
+                            "Hold still — locking on"
+                        } else if aim.motion_rgb > 0.55 || aim.motion_ir > 0.9 {
+                            "Keep it steady in the target"
+                        } else {
+                            "Line it up in the target"
+                        };
+                        let sub = if aim.calibrating {
+                            "This teaches Swatchlight this PC’s white. Keep it flat and steady — the ring fills when you’re locked on."
+                        } else {
+                            "Hold it flat where it glows. The scan starts when the ring fills — or press Space now."
+                        };
+                        (progress, title, sub)
+                    }
+                    None => (
+                        0.0,
+                        "Line it up in the target",
+                        "Hold it flat where it glows.",
+                    ),
+                };
+                ui::draw_text(
+                    painter,
+                    Pos2::new(cx, active_y),
+                    Align2::CENTER_CENTER,
+                    title,
+                    25.0,
+                    Weight::SemiBold,
+                    INK,
+                );
+                ui::paragraph(
+                    painter,
+                    Pos2::new(cx, active_y + 54.0),
+                    sub,
+                    14.5,
+                    Weight::Regular,
+                    ui::rgba(INK, 0.64),
+                    (w - 2.0 * margin_x(w)).min(680.0),
+                );
+                let pulse = now
+                    .saturating_duration_since(self.phase_started)
+                    .as_secs_f32();
+                self.draw_aim_viewfinder(
                     painter,
                     rect,
-                    prompt_y + 42.0,
-                    (0.18 + 0.12 * (age * 6.0).sin()).clamp(0.04, 1.0),
-                    None,
+                    active_y,
+                    self.aim.as_ref(),
+                    Some(progress),
+                    pulse,
                     false,
                 );
+                self.draw_aim_hints(painter, rect, "SPACE  Capture now   ·   ESC  Cancel");
             }
             Phase::Hold => {
                 let age = now
                     .saturating_duration_since(self.phase_started)
                     .as_secs_f32();
-                let progress = (age / HOLD_TIME).clamp(0.0, 1.0);
                 let title = if self.scan.as_ref().is_some_and(|s| s.calibrating) {
                     "Hold the white thing still"
                 } else {
@@ -2164,14 +2454,33 @@ impl SwatchlightApp {
                 };
                 ui::draw_text(
                     painter,
-                    Pos2::new(cx, prompt_y - 8.0),
+                    Pos2::new(cx, active_y),
                     Align2::CENTER_CENTER,
                     title,
                     25.0,
                     Weight::SemiBold,
                     INK,
                 );
-                self.draw_progress(painter, rect, prompt_y + 42.0, progress, None, false);
+                ui::paragraph(
+                    painter,
+                    Pos2::new(cx, active_y + 54.0),
+                    "The ring is full — reading in a moment.",
+                    14.5,
+                    Weight::Regular,
+                    ui::rgba(INK, 0.64),
+                    (w - 2.0 * margin_x(w)).min(680.0),
+                );
+                let _ = age;
+                self.draw_aim_viewfinder(
+                    painter,
+                    rect,
+                    active_y,
+                    self.aim.as_ref(),
+                    Some(1.0),
+                    age,
+                    false,
+                );
+                self.draw_aim_hints(painter, rect, "ESC  Cancel");
             }
             Phase::Scan => {
                 let step = scan_step.unwrap_or(0);
@@ -2188,7 +2497,7 @@ impl SwatchlightApp {
                 };
                 ui::draw_text(
                     painter,
-                    Pos2::new(cx, prompt_y - 8.0),
+                    Pos2::new(cx, active_y),
                     Align2::CENTER_CENTER,
                     title,
                     25.0,
@@ -2203,7 +2512,7 @@ impl SwatchlightApp {
                 self.draw_progress(
                     painter,
                     rect,
-                    prompt_y + 42.0,
+                    active_y + 42.0,
                     progress,
                     estimate,
                     step == 1,
@@ -2231,11 +2540,21 @@ impl SwatchlightApp {
 
     fn idle_prompt_for(&self, backend: Backend) -> (&'static str, &'static str, &'static str) {
         match backend {
-            Backend::Camera => (
-                "Hold something against the top of the screen",
-                "Press Space, then hold it flat right where it glows.\nThe webcam opens only for the scan; its light is on then.",
-                "Measure now",
-            ),
+            Backend::Camera => {
+                if self.camera_calibrated() {
+                    (
+                        "Hold something against the top of the screen",
+                        "Press Space, then line it up in the live target.\nThe scan starts on its own once you’re steady — the webcam closes afterward.",
+                        "Measure now",
+                    )
+                } else {
+                    (
+                        "Hold something against the top of the screen",
+                        "Press Space, then line it up in the live target; the scan starts once you’re steady.\nFirst time? Press W and hold plain white paper in the target to set white.",
+                        "Measure now",
+                    )
+                }
+            }
             Backend::Sensor => {
                 if !self.sensor_calibrated() {
                     (
@@ -2296,6 +2615,266 @@ impl SwatchlightApp {
                 ui::rgba(ink, 0.65),
                 (w - 2.0 * margin_x(w)).min(680.0),
             );
+        }
+    }
+
+    fn draw_aim_hints(&self, painter: &Painter, rect: Rect, text: &str) {
+        ui::draw_text(
+            painter,
+            Pos2::new(rect.center().x, rect.bottom() - 33.0),
+            Align2::CENTER_CENTER,
+            text,
+            11.5,
+            Weight::Mono,
+            ui::rgba(INK, 0.56),
+        );
+    }
+
+    /// Live targeting view for Camera glow. The RGB frame comes straight from
+    /// the camera worker; a small IR picture-in-picture and frame-to-frame
+    /// motion come from the Windows Hello sensor-camera stream. The reticle
+    /// brackets match the exact ROI average used by the color measurement.
+    fn draw_aim_viewfinder(
+        &self,
+        painter: &Painter,
+        rect: Rect,
+        active_y: f32,
+        aim: Option<&AimCtx>,
+        progress: Option<f32>,
+        phase_time: f32,
+        _warmup: bool,
+    ) {
+        let top = active_y + 104.0;
+        let avail_h = (rect.bottom() - top - 64.0).max(120.0);
+        let card_w = ((avail_h - 16.0) * 4.0 / 3.0)
+            .clamp(165.0, 480.0)
+            .min(rect.width() * 0.44);
+        let card_h = (card_w - 16.0) * 0.75 + 16.0;
+        let card = Rect::from_min_size(
+            Pos2::new(rect.center().x - card_w / 2.0, top),
+            Vec2::new(card_w, card_h),
+        );
+        ui::drop_shadow(painter, card, 25.0, 0.31, 12.0);
+        painter.rect_filled(card, 25.0, Color32::from_rgb(252, 252, 249));
+        painter.rect_stroke(
+            card,
+            25.0,
+            Stroke::new(1.0_f32, ui::rgba(INK, 0.08)),
+            StrokeKind::Inside,
+        );
+        let image = card.shrink(8.0);
+        painter.rect_filled(image, 18.0, Color32::from_rgb(28, 28, 32));
+
+        let preview = aim.and_then(|a| a.preview.as_ref());
+        if let Some(tex) = preview {
+            // Mirror front-camera preview so moving the object left on the
+            // glass moves it left in the view. The target ROI is symmetric.
+            painter.image(
+                tex.id(),
+                image,
+                Rect::from_min_max(egui::pos2(1.0, 0.0), egui::pos2(0.0, 1.0)),
+                Color32::WHITE,
+            );
+            // Soft vignette bands to keep white chrome legible over any frame.
+            for i in 0..10 {
+                let a = (30.0 - i as f32 * 2.5) as u8;
+                let band = Rect::from_min_size(image.min, Vec2::new(image.width(), 14.0));
+                painter.rect_filled(
+                    band.translate(Vec2::new(0.0, i as f32 * 4.0)),
+                    0.0,
+                    Color32::from_black_alpha(a),
+                );
+            }
+        } else {
+            // A restrained placeholder + spinner while the camera warms up.
+            let center = image.center();
+            ui::draw_text(
+                painter,
+                center + Vec2::new(0.0, 46.0),
+                Align2::CENTER_CENTER,
+                "Opening the viewfinder…",
+                14.0,
+                Weight::Medium,
+                Color32::from_rgba_unmultiplied(250, 250, 247, 190),
+            );
+            let radius = 21.0;
+            painter.circle_stroke(
+                center,
+                radius,
+                Stroke::new(2.4_f32, Color32::from_white_alpha(45)),
+            );
+            let start = phase_time.rem_euclid(std::f32::consts::TAU);
+            let mut prev: Option<Pos2> = None;
+            for i in 0..=14 {
+                let a = start + i as f32 / 14.0 * 1.55;
+                let p = center + Vec2::new(a.cos() * radius, a.sin() * radius);
+                if let Some(q) = prev {
+                    painter
+                        .line_segment([q, p], Stroke::new(3.4_f32, Color32::from_white_alpha(235)));
+                }
+                prev = Some(p);
+            }
+        }
+
+        if let Some(aim) = aim {
+            if preview.is_some() {
+                let roi = Rect::from_min_max(
+                    Pos2::new(
+                        image.left() + image.width() * 0.28,
+                        image.top() + image.height() * 0.28,
+                    ),
+                    Pos2::new(
+                        image.left() + image.width() * 0.72,
+                        image.top() + image.height() * 0.78,
+                    ),
+                );
+                let arm = (roi.width().min(roi.height()) * 0.20).clamp(12.0, 30.0);
+                let bracket = |color: Color32, width: f32| {
+                    for (corner, sx, sy) in [
+                        (roi.left_top(), 1.0, 1.0),
+                        (roi.right_top(), -1.0, 1.0),
+                        (roi.left_bottom(), 1.0, -1.0),
+                        (roi.right_bottom(), -1.0, -1.0),
+                    ] {
+                        let h_end = corner + Vec2::new(sx * arm, 0.0);
+                        let v_end = corner + Vec2::new(0.0, sy * arm);
+                        painter.line_segment([corner, h_end], Stroke::new(width, color));
+                        painter.line_segment([corner, v_end], Stroke::new(width, color));
+                    }
+                };
+                bracket(Color32::from_black_alpha(95), 7.0);
+                bracket(Color32::from_rgba_unmultiplied(255, 255, 252, 245), 3.2);
+
+                let center = Pos2::new(image.center().x, image.top() + image.height() * 0.53);
+                let radius = (image.height() * 0.105).clamp(18.0, 39.0);
+                painter.circle_stroke(
+                    center,
+                    radius,
+                    Stroke::new(5.6_f32, Color32::from_black_alpha(70)),
+                );
+                painter.circle_stroke(
+                    center,
+                    radius,
+                    Stroke::new(2.4_f32, Color32::from_white_alpha(78)),
+                );
+                let segments = 56usize;
+                if let Some(p) = progress {
+                    let p = p.clamp(0.0, 1.0);
+                    let color = Color32::from_white_alpha(245);
+                    let shadow = Stroke::new(6.6_f32, Color32::from_black_alpha(75));
+                    let bright = Stroke::new(4.0_f32, color);
+                    for pass in 0..2 {
+                        let stroke = if pass == 0 { shadow } else { bright };
+                        let count = ((p * segments as f32).round() as usize).min(segments);
+                        for i in 0..count {
+                            let a0 = -std::f32::consts::FRAC_PI_2
+                                + std::f32::consts::TAU * i as f32 / segments as f32;
+                            let a1 = -std::f32::consts::FRAC_PI_2
+                                + std::f32::consts::TAU * (i as f32 + 1.0) / segments as f32;
+                            painter.line_segment(
+                                [
+                                    center + Vec2::new(a0.cos() * radius, a0.sin() * radius),
+                                    center + Vec2::new(a1.cos() * radius, a1.sin() * radius),
+                                ],
+                                stroke,
+                            );
+                        }
+                    }
+                }
+                painter.circle_filled(center, 3.2, Color32::from_white_alpha(245));
+                painter.circle_stroke(
+                    center,
+                    3.8,
+                    Stroke::new(1.4_f32, Color32::from_black_alpha(95)),
+                );
+
+                // Live RGB chip, top-left.
+                let rgb_label = "RGB · LIVE";
+                let chip_w = ui::text_width(painter, rgb_label, 9.5, Weight::MonoBold) + 28.0;
+                let chip =
+                    Rect::from_min_size(image.min + Vec2::new(11.0, 11.0), Vec2::new(chip_w, 23.0));
+                painter.rect_filled(chip, 11.5, Color32::from_rgba_unmultiplied(19, 19, 23, 188));
+                painter.circle_filled(
+                    Pos2::new(chip.left() + 12.0, chip.center().y),
+                    2.8,
+                    Color32::from_rgb(132, 225, 166),
+                );
+                ui::draw_text(
+                    painter,
+                    Pos2::new(chip.left() + 19.0, chip.center().y),
+                    Align2::LEFT_CENTER,
+                    rgb_label,
+                    9.5,
+                    Weight::MonoBold,
+                    Color32::from_white_alpha(232),
+                );
+
+                // IR picture-in-picture, bottom-right.
+                if let Some(ir_tex) = aim.ir_preview.as_ref() {
+                    let ih = (image.height() * 0.24).clamp(42.0, 64.0);
+                    let iw = ih * 16.0 / 9.0;
+                    let ir_rect = Rect::from_min_size(
+                        Pos2::new(image.right() - iw - 10.0, image.bottom() - ih - 10.0),
+                        Vec2::new(iw, ih),
+                    );
+                    painter.rect_filled(
+                        ir_rect.expand(3.0),
+                        9.0,
+                        Color32::from_rgba_unmultiplied(20, 20, 24, 228),
+                    );
+                    painter.image(
+                        ir_tex.id(),
+                        ir_rect,
+                        Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                    painter.rect_stroke(
+                        ir_rect,
+                        6.0,
+                        Stroke::new(1.0_f32, Color32::from_white_alpha(90)),
+                        StrokeKind::Inside,
+                    );
+                    let ir_label = Rect::from_min_size(
+                        ir_rect.min + Vec2::new(4.0, 4.0),
+                        Vec2::new(25.0, 16.0),
+                    );
+                    painter.rect_filled(
+                        ir_label,
+                        5.0,
+                        Color32::from_rgba_unmultiplied(15, 15, 18, 210),
+                    );
+                    ui::draw_text(
+                        painter,
+                        ir_label.center(),
+                        Align2::CENTER_CENTER,
+                        "IR",
+                        8.5,
+                        Weight::MonoBold,
+                        Color32::from_white_alpha(235),
+                    );
+                } else {
+                    let label = "IR warming up…";
+                    let lw = ui::text_width(painter, label, 9.0, Weight::Mono) + 18.0;
+                    let chip = Rect::from_min_size(
+                        Pos2::new(image.right() - lw - 10.0, image.bottom() - 31.0),
+                        Vec2::new(lw, 21.0),
+                    );
+                    painter.rect_filled(
+                        chip,
+                        10.5,
+                        Color32::from_rgba_unmultiplied(19, 19, 23, 170),
+                    );
+                    ui::draw_text(
+                        painter,
+                        chip.center(),
+                        Align2::CENTER_CENTER,
+                        label,
+                        9.0,
+                        Weight::Mono,
+                        Color32::from_white_alpha(205),
+                    );
+                }
+            }
         }
     }
 
@@ -3059,7 +3638,7 @@ impl SwatchlightApp {
                     "It bounces back its own color.",
                     "Your webcam reads that light; a black frame takes the room out.",
                 ],
-                "A webcam opens only while a measurement runs, then closes again. Auto exposure and white balance vary by camera, so press W and hold up plain white paper to teach Swatchlight this PC’s white. Inspired by nocamera by Cody Collier · a90.com/nocamera.",
+                "A webcam opens only while a measurement runs, then closes again. A Windows Hello IR camera, when present, joins the live targeting view. Auto exposure and white balance vary by camera, so press W and hold up plain white paper in the target to teach Swatchlight this PC’s white. Inspired by nocamera by Cody Collier · a90.com/nocamera.",
             ),
             Backend::Sensor => (
                 ["X", "Y", "Z"],
@@ -3291,7 +3870,7 @@ impl SwatchlightApp {
             (
                 PreferredMode::Camera,
                 "Camera glow",
-                "Use the webcam as a light sensor while the screen shines white. It opens only during a measurement; the indicator is on then.".into(),
+                "Use the webcam as a light sensor while the screen shines white. Windows Hello IR cameras add a live targeting view. Both open only during a measurement.".into(),
                 cam_status_text,
             ),
             (
@@ -3466,6 +4045,74 @@ fn ease(t: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+fn normalize_thumb(mut v: Vec<f32>, floor: f32) -> Vec<f32> {
+    if v.is_empty() {
+        return v;
+    }
+    let mean = v.iter().sum::<f32>() / v.len() as f32;
+    for x in &mut v {
+        *x -= mean;
+    }
+    let var = v.iter().map(|x| x * x).sum::<f32>() / v.len() as f32;
+    let scale = var.sqrt().max(floor);
+    for x in &mut v {
+        *x /= scale;
+    }
+    v
+}
+
+fn mean_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+    if a.len() != b.len() || a.is_empty() {
+        return 0.0;
+    }
+    a.iter().zip(b).map(|(x, y)| (x - y).abs()).sum::<f32>() / a.len() as f32
+}
+
+/// Normalized luma thumbnail of the camera's measurement rectangle. Subtracting
+/// the mean and dividing by contrast makes motion detection insensitive to
+/// webcam auto-exposure drift.
+fn roi_luma_thumb(rgba: &[u8], width: usize, height: usize, n: usize) -> Vec<f32> {
+    let mut out = Vec::with_capacity(n * n);
+    if width == 0 || height == 0 || n == 0 || rgba.len() < width * height * 4 {
+        return out;
+    }
+    let x0 = width * 28 / 100;
+    let x1 = (width * 72 / 100).max(x0 + 1).min(width);
+    let y0 = height * 28 / 100;
+    let y1 = (height * 78 / 100).max(y0 + 1).min(height);
+    for gy in 0..n {
+        for gx in 0..n {
+            let x = (x0 + (x1 - x0) * (2 * gx + 1) / (2 * n)).min(width - 1);
+            let y = (y0 + (y1 - y0) * (2 * gy + 1) / (2 * n)).min(height - 1);
+            let i = (y * width + x) * 4;
+            out.push(
+                0.2126 * rgba[i] as f32 + 0.7152 * rgba[i + 1] as f32 + 0.0722 * rgba[i + 2] as f32,
+            );
+        }
+    }
+    normalize_thumb(out, 8.0)
+}
+
+fn ir_luma_thumb(frame: &IrFrame, n: usize) -> Vec<f32> {
+    let (w, h) = (frame.width as usize, frame.height as usize);
+    let mut out = Vec::with_capacity(n * n);
+    if w == 0 || h == 0 || n == 0 || frame.data.len() < w * h {
+        return out;
+    }
+    let x0 = w * 28 / 100;
+    let x1 = (w * 72 / 100).max(x0 + 1).min(w);
+    let y0 = h * 28 / 100;
+    let y1 = (h * 78 / 100).max(y0 + 1).min(h);
+    for gy in 0..n {
+        for gx in 0..n {
+            let x = (x0 + (x1 - x0) * (2 * gx + 1) / (2 * n)).min(w - 1);
+            let y = (y0 + (y1 - y0) * (2 * gy + 1) / (2 * n)).min(h - 1);
+            out.push(frame.data[y * w + x] as f32);
+        }
+    }
+    normalize_thumb(out, 0.75)
+}
+
 /// The webcam bit. Auto only wakes the camera when there is no colour-capable
 /// ambient-light sensor; Sensor and Screen modes never touch it.
 fn needs_camera(mode: PreferredMode, sensor_ready: bool) -> bool {
@@ -3545,7 +4192,7 @@ impl eframe::App for SwatchlightApp {
         self.sync(now);
         self.process_dev_screenshots(ctx);
         if self.picker.is_none() {
-            self.advance(now);
+            self.advance(ctx, now);
         }
 
         egui::CentralPanel::default()
@@ -3596,6 +4243,7 @@ impl eframe::App for SwatchlightApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn camera_is_only_used_when_the_chosen_mode_needs_it() {
@@ -3620,5 +4268,90 @@ mod tests {
         assert_eq!(scan_phase_at(1.0, steps).0, 2);
         assert_eq!(scan_phase_at(1.44, steps).0, 2);
         assert_eq!(scan_phase_at(99.0, steps), (2, 0.45));
+    }
+
+    fn synthetic_rgba(block_x: usize, gain: u8) -> Vec<u8> {
+        let (w, h) = (640usize, 480usize);
+        let mut out = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let mut v = (90 + (x % 64) + (y % 48)) as u8 + gain;
+                if x >= block_x && x < block_x + 56 && y >= 170 && y < 290 {
+                    v = 225 + gain;
+                }
+                let i = (y * w + x) * 4;
+                out[i] = v;
+                out[i + 1] = v;
+                out[i + 2] = v;
+                out[i + 3] = 255;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn targeting_motion_ignores_global_exposure_shifts() {
+        let a = roi_luma_thumb(&synthetic_rgba(200, 0), 640, 480, AIM_GRID);
+        let b = roi_luma_thumb(&synthetic_rgba(200, 12), 640, 480, AIM_GRID);
+        assert!(
+            mean_abs_diff(&a, &b) < 1e-4,
+            "a brightness shift is not motion"
+        );
+    }
+
+    #[test]
+    fn targeting_motion_sees_a_moving_object() {
+        let a = roi_luma_thumb(&synthetic_rgba(200, 0), 640, 480, AIM_GRID);
+        let b = roi_luma_thumb(&synthetic_rgba(250, 0), 640, 480, AIM_GRID);
+        let motion = mean_abs_diff(&a, &b);
+        assert!(
+            motion > AIM_RGB_STABLE,
+            "movement score {motion} should exceed the lock threshold"
+        );
+    }
+
+    #[test]
+    fn ir_thumbnail_is_normalized_for_motion_tracking() {
+        let frame_a = IrFrame {
+            seq: 1,
+            width: 640,
+            height: 360,
+            data: Arc::new(vec![12u8; 640 * 360]),
+            min: 12,
+            max: 12,
+        };
+        let mut lit = vec![12u8; 640 * 360];
+        for y in 110..250 {
+            for x in 200..380 {
+                lit[y * 640 + x] = 80;
+            }
+        }
+        let frame_b = IrFrame {
+            seq: 2,
+            width: 640,
+            height: 360,
+            data: Arc::new(lit.clone()),
+            min: 12,
+            max: 80,
+        };
+        let mut shifted = lit;
+        for y in 110..250 {
+            for x in 360..540 {
+                shifted[y * 640 + x] = 80;
+            }
+        }
+        let frame_c = IrFrame {
+            seq: 3,
+            width: 640,
+            height: 360,
+            data: Arc::new(shifted),
+            min: 12,
+            max: 80,
+        };
+        let ta = ir_luma_thumb(&frame_a, AIM_GRID);
+        let tb = ir_luma_thumb(&frame_b, AIM_GRID);
+        let tc = ir_luma_thumb(&frame_c, AIM_GRID);
+        assert_eq!(ta.len(), AIM_GRID * AIM_GRID);
+        assert!(mean_abs_diff(&tb, &tc) > 0.2);
     }
 }
