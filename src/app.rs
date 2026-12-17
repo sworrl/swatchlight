@@ -103,6 +103,7 @@ enum Action {
     ToggleSound,
     Format,
     SetWhite,
+    ResetWhite,
     CopyCurrent,
     Back,
     HistPrev,
@@ -508,6 +509,7 @@ impl SwatchlightApp {
                     "sound" => Some(Action::ToggleSound),
                     "format" => Some(Action::Format),
                     "white" => Some(Action::SetWhite),
+                    "resetwhite" => Some(Action::ResetWhite),
                     "copy" => Some(Action::CopyCurrent),
                     "prev" => Some(Action::HistPrev),
                     "next" => Some(Action::HistNext),
@@ -725,6 +727,14 @@ impl SwatchlightApp {
 
     fn camera_calibrated(&self) -> bool {
         self.state.camera_ref_linear.is_some()
+    }
+
+    fn active_backend_calibrated(&self) -> bool {
+        match self.active_backend() {
+            Backend::Camera => self.camera_calibrated(),
+            Backend::Sensor => self.sensor_calibrated(),
+            Backend::Screen => false,
+        }
     }
 
     // ---------------------------------------------------------------------
@@ -1000,8 +1010,19 @@ impl SwatchlightApp {
                     match scan.kind {
                         ScanKind::Camera => {
                             let r = summary.bounce;
-                            if r.iter().all(|v| v.is_finite() && *v > 1e-5) {
+                            if plausible_camera_white(r) {
                                 self.state.camera_ref_linear = Some(r);
+                            } else {
+                                self.pending_calibration = false;
+                                self.phase = Phase::Idle;
+                                self.fade_bg_to(PAGE, 0.35, now);
+                                self.note = Some(Note {
+                                    title: "That white looks tinted".into(),
+                                    sub: "White wasn’t changed. Use plain white paper, fill the glow evenly, then press W to try again.\nPress Shift+W to reset to the default white.".into(),
+                                    until: now + Duration::from_secs(6),
+                                });
+                                self.sounds.fail();
+                                return;
                             }
                         }
                         ScanKind::Sensor => {
@@ -1016,7 +1037,7 @@ impl SwatchlightApp {
                     self.fade_bg_to(PAGE, 0.35, now);
                     self.note = Some(Note {
                         title: "White is set".into(),
-                        sub: "Every color is now measured against it. Hold up anything, then press Space.".into(),
+                        sub: "Every color is now measured against it. Hold up anything, then press Space.\nPress Shift+W to reset this white to the default.".into(),
                         until: now + Duration::from_secs(5),
                     });
                     self.sounds.done();
@@ -1078,6 +1099,36 @@ impl SwatchlightApp {
         self.flash = None;
         self.pending_calibration = false;
         self.view = View::Home;
+        self.sounds.tick();
+    }
+
+    fn reset_white(&mut self, now: Instant) {
+        if self.view != View::Home || self.phase != Phase::Idle || self.picker.is_some() {
+            return;
+        }
+        let backend = self.active_backend();
+        if backend == Backend::Screen {
+            self.flash(
+                "White calibration is for glow modes. Screen eyedropper reads pixels directly.",
+                now,
+            );
+            self.sounds.tick();
+            return;
+        }
+        let cleared = match backend {
+            Backend::Camera => self.state.camera_ref_linear.take().is_some(),
+            Backend::Sensor => self.state.sensor_ref_xyz.take().is_some(),
+            Backend::Screen => false,
+        };
+        if !cleared {
+            self.flash("White is already using the default.", now);
+            self.sounds.tick();
+            return;
+        }
+        self.pending_calibration = false;
+        self.note = None;
+        self.save();
+        self.flash("White reset to the default", now);
         self.sounds.tick();
     }
 
@@ -1398,6 +1449,7 @@ impl SwatchlightApp {
             Action::ToggleSound => self.toggle_sound(now),
             Action::Format => self.cycle_format(now),
             Action::SetWhite => self.set_white(now),
+            Action::ResetWhite => self.reset_white(now),
             Action::CopyCurrent => self.copy_current(ctx, now),
             Action::Back => self.close_overlay(now),
             Action::HistPrev => self.history_move(-1, now),
@@ -1414,10 +1466,12 @@ impl SwatchlightApp {
     // ---------------------------------------------------------------------
 
     fn collect_home_keys(&mut self, ctx: &Context, _now: Instant, actions: &mut Vec<Action>) {
-        let (plain, esc, space, enter, d, h, qmark, m, w, c, tab) = ctx.input(|i| {
+        let (plain, shift, esc, space, enter, d, h, qmark, m, w, c, tab) = ctx.input(|i| {
             let plain = !(i.modifiers.ctrl || i.modifiers.alt || i.modifiers.command);
+            let shift = i.modifiers.shift;
             (
                 plain,
+                shift,
                 i.key_pressed(Key::Escape),
                 i.key_pressed(Key::Space),
                 i.key_pressed(Key::Enter),
@@ -1465,7 +1519,11 @@ impl SwatchlightApp {
             actions.push(Action::ToggleSound);
         }
         if w {
-            actions.push(Action::SetWhite);
+            if shift {
+                actions.push(Action::ResetWhite);
+            } else {
+                actions.push(Action::SetWhite);
+            }
         }
         if c {
             actions.push(Action::Format);
@@ -1794,7 +1852,7 @@ impl SwatchlightApp {
         } else {
             "Hide"
         };
-        let hints = vec![
+        let mut hints = vec![
             Hint::new("ESC", esc_label, Some(Action::HomeEscape), false),
             Hint::new("SPACE", space_label, Some(Action::Measure), false),
             Hint::new("D", "Colors", Some(Action::ToggleHistory), false),
@@ -1819,6 +1877,17 @@ impl SwatchlightApp {
             ),
             Hint::new("CTRL+Q", "Quit", Some(Action::Quit), true),
         ];
+        if self.active_backend_calibrated() {
+            if let Some(pos) = hints
+                .iter()
+                .position(|h| h.action == Some(Action::SetWhite))
+            {
+                hints.insert(
+                    pos + 1,
+                    Hint::new("SHIFT+W", "Reset white", Some(Action::ResetWhite), true),
+                );
+            }
+        }
         if let Some(a) = self.draw_hints(ui, painter, rect, ink, hints, rect.bottom() - 31.0) {
             actions.push(a);
         }
@@ -2126,6 +2195,20 @@ impl SwatchlightApp {
                         "measure_now",
                     ) {
                         actions.push(Action::Measure);
+                    }
+                    if glow_mode && self.active_backend_calibrated() && h >= 700.0 {
+                        if Self::action_button(
+                            ui,
+                            painter,
+                            Pos2::new(cx, prompt_y + 198.0),
+                            "Reset white to default",
+                            Some("SHIFT+W"),
+                            false,
+                            ink,
+                            "reset_white",
+                        ) {
+                            actions.push(Action::ResetWhite);
+                        }
                     }
                 }
                 self.draw_flash(painter, rect, now, ink, 92.0);
@@ -3603,6 +3686,19 @@ impl eframe::App for SwatchlightApp {
     }
 }
 
+/// A white-paper bounce should be reasonably bright and close to neutral in
+/// linear sRGB. A stray W press with a finger, dark sleeve, or no paper often
+/// produces a wildly coloured reference; rejecting that keeps the previous
+/// calibration (or the built-in default) instead of wrecking every later pick.
+fn plausible_camera_white(rgb: [f64; 3]) -> bool {
+    if !rgb.iter().all(|v| v.is_finite()) {
+        return false;
+    }
+    let max = rgb.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let min = rgb.iter().copied().fold(f64::INFINITY, f64::min);
+    max >= 0.035 && min / max >= 0.35
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3630,5 +3726,20 @@ mod tests {
         assert_eq!(scan_phase_at(1.0, steps).0, 2);
         assert_eq!(scan_phase_at(1.44, steps).0, 2);
         assert_eq!(scan_phase_at(99.0, steps), (2, 0.45));
+    }
+
+    #[test]
+    fn implausible_white_references_are_rejected() {
+        assert!(plausible_camera_white([0.34, 0.34, 0.34]));
+        assert!(plausible_camera_white([0.30, 0.25, 0.20]));
+        // The reference saved by the accidental magenta-tinted white scan on
+        // this PC must not be accepted as white paper.
+        assert!(!plausible_camera_white([
+            0.187658783716843,
+            0.0282041207554413,
+            0.233147901696075,
+        ]));
+        assert!(!plausible_camera_white([0.02, 0.02, 0.02]));
+        assert!(!plausible_camera_white([f64::NAN, 0.2, 0.2]));
     }
 }

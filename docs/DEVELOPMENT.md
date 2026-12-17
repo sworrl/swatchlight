@@ -83,6 +83,8 @@ Closing the main window, `Alt+F4`, or pressing Esc from the main screen cancels 
 
 **Do not add an aiming/stabilization gate.** Version 0.1.2 opened the cameras into a live viewfinder and waited for a stability ring to fill, with automatic retries after a moved scan. That made a color pick take seconds longer and was rejected: pressing Measure must go straight through Warmup → Hold → Scan → Pour. The Windows Hello IR camera was also removed from the capture path in 0.1.3. It is about an inch to the right of the RGB camera, so its field of view is offset (especially for an object held close to the screen); using the RGB measurement region or its motion as a lock condition was misaligned. A future IR feature would need real parallax calibration and must not block the immediate capture path.
 
+**White reference safety.** `W` starts a calibration scan in Camera glow; on success it writes linear-sRGB bounce to `camera_ref_linear`. Since 0.1.4 that only happens when `plausible_camera_white` accepts the mean: finite channels, max ≥ 0.035, and min/max ≥ 0.35. Otherwise the previous reference (or built-in `[0.34, 0.34, 0.34]`) stays in place and the note says the white looks tinted. This was added after an accidental W scan on 0.1.3 saved `[0.1877, 0.0282, 0.2331]` (min/max 0.12), turning measurements magenta/green. `Shift+W`, or the **Reset white to default** button shown on the Camera glow idle screen when a reference is saved, calls `reset_white`: it removes the active glow backend's saved reference (`camera_ref_linear.take()` or `sensor_ref_xyz.take()`), saves state, and keeps `picks`. Hints are dynamic; on short windows the hint remains even when the button is omitted. Screen eyedropper has no white calibration to reset. Tests cover the guard using the actual accidental value; the saved 0.1.3 state was backed up before clearing.
+
 The helper was tested with both a posted `WM_HOTKEY` (`wParam = 0x5A57`) and a real `keybd_event` Ctrl+Alt+Shift+C while the main window was hidden. Both the hotkey registration and tray `NIM_ADD` reported success on the build PC. On a PC where the shortcut is already owned by another program, the Capture mode screen reports that fact.
 
 ## Hardware notes
@@ -99,7 +101,7 @@ The process is per-monitor-v2 DPI aware. `capture_rect` BitBlts the monitor rect
 
 Only the monitor containing the Swatchlight window is captured. That is deliberate in v0.1: supporting monitors with different DPI scaling needs a coordinate-space per monitor and a second overlay window, which is not yet implemented.
 
-## Release checklist (used for v0.1.3)
+## Release checklist (used for v0.1.4)
 
 1. `cargo fmt --all -- --check`, `cargo test --locked`, `cargo build --release --locked`.
 2. Copy `target\release\swatchlight.exe` to `dist\Swatchlight.exe`.
@@ -116,4 +118,4 @@ Only the monitor containing the Swatchlight window is captured. That is delibera
 7. Export only the public certificate, create `SHA256SUMS.txt`, publish the executable, installer, certificate, checksums, and source as a GitHub release, and tag the matching commit.
 8. Test on a clean Windows profile where applicable. This PC's certificate is not publicly trusted; never upload the private key or `.pfx`.
 
-The app version and Win32 `VERSIONINFO` block are both `0.1.3`. Bump `Cargo.toml`, `assets/swatchlight.rc` (`FILEVERSION` / `PRODUCTVERSION` and string fields), and the release tag together.
+The app version and Win32 `VERSIONINFO` block are both `0.1.4`. Bump `Cargo.toml`, `assets/swatchlight.rc` (`FILEVERSION` / `PRODUCTVERSION` and string fields), and the release tag together.
